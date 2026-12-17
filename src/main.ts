@@ -3,6 +3,7 @@ import { notifyHttpAuthFailure, startSessionGuard } from './api/sessionGuard';
 import { parseWorkHoursPayload } from './api/workHoursSync';
 import { PilotEngine } from './engine/stateMachine';
 import { getPilotStore } from './storage/store';
+import { PilotWidget } from './ui/App';
 
 const APP_TAG = '[Teams Status Pilot]';
 
@@ -18,6 +19,7 @@ function bootstrap(): void {
   }
 
   const engine = new PilotEngine(store);
+  const widget = new PilotWidget(store, engine);
 
   installInterceptors({
     shouldForceActiveReport: () => engine.shouldForceActiveReport(),
@@ -42,9 +44,10 @@ function bootstrap(): void {
   });
 
   engine.start();
+  widget.mount();
 
   const { mode, fixedStatus } = store.getState();
-  console.info(`${APP_TAG} Engine active on ${host} (mode: ${mode}, fixed: ${fixedStatus})`);
+  console.info(`${APP_TAG} Ready on ${host} (mode: ${mode}, fixed: ${fixedStatus})`);
 }
 
 bootstrap();
