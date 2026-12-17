@@ -202,8 +202,8 @@ export class PilotStore {
     this.listeners.clear();
   }
 
-  update(mutator: (current: PilotState) => PilotState): PilotState {
-    const next = normalizeState(mutator(this.state));
+  update(mutator: (current: PilotState) => PilotState, now = Date.now()): PilotState {
+    const next = normalizeState(mutator(this.state), now);
     this.state = next;
     gmSet(STATE_STORAGE_KEY, next);
     this.emit();
@@ -254,19 +254,22 @@ export class PilotStore {
     const returnMode: BaseMode =
       this.state.mode === 'timed' ? this.state.timedOverride.returnMode : this.state.mode;
 
-    return this.update((current) => ({
-      ...current,
-      mode: 'timed',
-      timedOverride: {
-        active: true,
-        status: params.status,
-        startedAt: now,
-        expiresAt: now + durationMs,
-        returnMode,
-        macroId: params.macroId ?? null,
-        note: params.note ?? '',
-      },
-    }));
+    return this.update(
+      (current) => ({
+        ...current,
+        mode: 'timed',
+        timedOverride: {
+          active: true,
+          status: params.status,
+          startedAt: now,
+          expiresAt: now + durationMs,
+          returnMode,
+          macroId: params.macroId ?? null,
+          note: params.note ?? '',
+        },
+      }),
+      now,
+    );
   }
 
   clearTimedOverride(): PilotState {
