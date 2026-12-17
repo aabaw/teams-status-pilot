@@ -1,5 +1,18 @@
 export type TickCallback = () => void;
 
+export interface TrustedTypesPolicyLike {
+  createScriptURL?: (input: string) => unknown;
+}
+
+export interface TrustedTypesFactoryLike {
+  createPolicy: (
+    policyName: string,
+    rules: {
+      createScriptURL?: (input: string) => string;
+    },
+  ) => TrustedTypesPolicyLike;
+}
+
 const WORKER_SCRIPT = [
   'let timerId = null;',
   'self.onmessage = (event) => {',
@@ -15,6 +28,38 @@ const WORKER_SCRIPT = [
   '  }',
   '};',
 ].join('\n');
+
+let cachedWorkerPolicy: TrustedTypesPolicyLike | null | undefined;
+
+function getWorkerScriptUrlPolicy(): TrustedTypesPolicyLike | null {
+  if (cachedWorkerPolicy !== undefined) {
+    return cachedWorkerPolicy;
+  }
+
+  const tt = (globalThis as { trustedTypes?: TrustedTypesFactoryLike }).trustedTypes;
+  if (!tt || typeof tt.createPolicy !== 'function') {
+    cachedWorkerPolicy = null;
+    return null;
+  }
+
+  try {
+    cachedWorkerPolicy = tt.createPolicy('teams-status-pilot-worker', {
+      createScriptURL: (input: string) => input,
+    });
+  } catch {
+    cachedWorkerPolicy = null;
+  }
+
+  return cachedWorkerPolicy;
+}
+
+export function resolveWorkerScriptUrl(rawBlobUrl: string): string | unknown {
+  const policy = getWorkerScriptUrlPolicy();
+  if (policy && typeof policy.createScriptURL === 'function') {
+    return policy.createScriptURL(rawBlobUrl);
+  }
+  return rawBlobUrl;
+}
 
 export class WorkerTimer {
   private worker: Worker | null = null;
@@ -33,7 +78,8 @@ export class WorkerTimer {
       try {
         const blob = new Blob([WORKER_SCRIPT], { type: 'application/javascript' });
         this.blobUrl = URL.createObjectURL(blob);
-        this.worker = new Worker(this.blobUrl);
+        const scriptUrl = resolveWorkerScriptUrl(this.blobUrl) as string;
+        this.worker = new Worker(scriptUrl);
         this.worker.onmessage = () => {
           if (this.running) {
             onTick();

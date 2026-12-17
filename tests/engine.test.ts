@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { HumanSimulator } from '../src/engine/humanSimulator';
 import { computeDailyLunchWindowMinutes, evaluateSchedule } from '../src/engine/scheduleGuard';
 import { PilotEngine } from '../src/engine/stateMachine';
+import { resolveWorkerScriptUrl } from '../src/engine/workerTimer';
 import { createDefaultState } from '../src/storage/defaults';
 import { resetMemoryStoreForTests } from '../src/storage/gmBridge';
 import { PilotStore } from '../src/storage/store';
@@ -222,5 +223,38 @@ describe('PilotEngine stateMachine', () => {
 
     expect(pushed).toEqual(['Available', 'Busy']);
     expect(engine.getTelemetry().effectiveStatus).toBe('Busy');
+  });
+});
+
+describe('resolveWorkerScriptUrl Trusted Types', () => {
+  it('wraps blob URLs with a TrustedScriptURL policy when trustedTypes is enforced', () => {
+    const g = globalThis as unknown as {
+      trustedTypes?: {
+        createPolicy: (
+          name: string,
+          rules: { createScriptURL?: (val: string) => string },
+        ) => { createScriptURL: (val: string) => { __brand: string; val: string } };
+      };
+    };
+    const prev = g.trustedTypes;
+    g.trustedTypes = {
+      createPolicy: (_name, rules) => ({
+        createScriptURL: (val: string) => ({
+          __brand: 'TrustedScriptURL',
+          val: rules.createScriptURL ? rules.createScriptURL(val) : val,
+        }),
+      }),
+    };
+
+    try {
+      const wrapped = resolveWorkerScriptUrl('blob:https://teams.cloud.microsoft/123') as {
+        __brand: string;
+        val: string;
+      };
+      expect(wrapped.__brand).toBe('TrustedScriptURL');
+      expect(wrapped.val).toBe('blob:https://teams.cloud.microsoft/123');
+    } finally {
+      g.trustedTypes = prev;
+    }
   });
 });
