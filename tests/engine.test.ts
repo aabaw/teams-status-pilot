@@ -2,7 +2,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { HumanSimulator } from '../src/engine/humanSimulator';
 import { computeDailyLunchWindowMinutes, evaluateSchedule } from '../src/engine/scheduleGuard';
 import { PilotEngine } from '../src/engine/stateMachine';
-import { resolveWorkerScriptUrl } from '../src/engine/workerTimer';
+import {
+  resetWorkerScriptUrlPolicyForTests,
+  resolveWorkerScriptUrl,
+} from '../src/engine/workerTimer';
 import { createDefaultState } from '../src/storage/defaults';
 import { resetMemoryStoreForTests } from '../src/storage/gmBridge';
 import { PilotStore } from '../src/storage/store';
@@ -227,6 +230,10 @@ describe('PilotEngine stateMachine', () => {
 });
 
 describe('resolveWorkerScriptUrl Trusted Types', () => {
+  beforeEach(() => {
+    resetWorkerScriptUrlPolicyForTests();
+  });
+
   it('wraps blob URLs with a TrustedScriptURL policy when trustedTypes is enforced', () => {
     const g = globalThis as unknown as {
       trustedTypes?: {
@@ -253,6 +260,25 @@ describe('resolveWorkerScriptUrl Trusted Types', () => {
       };
       expect(wrapped.__brand).toBe('TrustedScriptURL');
       expect(wrapped.val).toBe('blob:https://teams.cloud.microsoft/123');
+    } finally {
+      g.trustedTypes = prev;
+    }
+  });
+  it('returns null without throwing when no allowlisted Trusted Types policy succeeds', () => {
+    const g = globalThis as unknown as {
+      trustedTypes?: {
+        createPolicy: (name: string) => unknown;
+      };
+    };
+    const prev = g.trustedTypes;
+    g.trustedTypes = {
+      createPolicy: () => {
+        throw new Error('CSP blocked');
+      },
+    };
+
+    try {
+      expect(resolveWorkerScriptUrl('blob:https://teams.cloud.microsoft/456')).toBeNull();
     } finally {
       g.trustedTypes = prev;
     }

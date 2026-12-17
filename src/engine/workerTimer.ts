@@ -1,6 +1,6 @@
 export type TickCallback = () => void;
 
-export interface TrustedTypesPolicyLike {
+export interface TrustedScriptUrlPolicyLike {
   createScriptURL?: (input: string) => unknown;
 }
 
@@ -10,7 +10,7 @@ export interface TrustedTypesFactoryLike {
     rules: {
       createScriptURL?: (input: string) => string;
     },
-  ) => TrustedTypesPolicyLike;
+  ) => TrustedScriptUrlPolicyLike;
 }
 
 const WORKER_SCRIPT = [
@@ -29,9 +29,16 @@ const WORKER_SCRIPT = [
   '};',
 ].join('\n');
 
-let cachedWorkerPolicy: TrustedTypesPolicyLike | null | undefined;
+const TEAMS_WORKER_POLICY_NAMES: readonly string[] = [
+  '@msteams/services-utilities-worker-loader#calling-worker',
+  '@msteams/core-cdl-worker-common#create-cdl-worker',
+  '@msteams/core-services-telemetry-worker#TelemetryWorker',
+  '@1js/midgard-trusted-types',
+];
 
-function getWorkerScriptUrlPolicy(): TrustedTypesPolicyLike | null {
+let cachedWorkerPolicy: TrustedScriptUrlPolicyLike | null | undefined;
+
+function getWorkerScriptUrlPolicy(): TrustedScriptUrlPolicyLike | null {
   if (cachedWorkerPolicy !== undefined) {
     return cachedWorkerPolicy;
   }
@@ -42,15 +49,28 @@ function getWorkerScriptUrlPolicy(): TrustedTypesPolicyLike | null {
     return null;
   }
 
-  try {
-    cachedWorkerPolicy = tt.createPolicy('teams-status-pilot-worker', {
-      createScriptURL: (input: string) => input,
-    });
-  } catch {
-    cachedWorkerPolicy = null;
+  // Only attempt policy names explicitly allowed by Teams' CSP allowlist;
+  // do not call createPolicy with arbitrary/unlisted names because CSP reports violations.
+  for (const policyName of TEAMS_WORKER_POLICY_NAMES) {
+    try {
+      const policy = tt.createPolicy(policyName, {
+        createScriptURL: (input: string) => input,
+      });
+      if (policy && typeof policy.createScriptURL === 'function') {
+        cachedWorkerPolicy = policy;
+        return cachedWorkerPolicy;
+      }
+    } catch {
+      // Try next allowlisted policy name if already registered or rejected
+    }
   }
 
-  return cachedWorkerPolicy;
+  cachedWorkerPolicy = null;
+  return null;
+}
+
+export function resetWorkerScriptUrlPolicyForTests(): void {
+  cachedWorkerPolicy = undefined;
 }
 
 export function resolveWorkerScriptUrl(rawBlobUrl: string): string | unknown {
@@ -58,7 +78,7 @@ export function resolveWorkerScriptUrl(rawBlobUrl: string): string | unknown {
   if (policy && typeof policy.createScriptURL === 'function') {
     return policy.createScriptURL(rawBlobUrl);
   }
-  return rawBlobUrl;
+  return null;
 }
 
 export class WorkerTimer {
@@ -78,21 +98,25 @@ export class WorkerTimer {
       try {
         const blob = new Blob([WORKER_SCRIPT], { type: 'application/javascript' });
         this.blobUrl = URL.createObjectURL(blob);
-        const scriptUrl = resolveWorkerScriptUrl(this.blobUrl) as string;
-        this.worker = new Worker(scriptUrl);
-        this.worker.onmessage = () => {
-          if (this.running) {
-            onTick();
-          }
-        };
-        this.worker.onerror = () => {
+        const scriptUrl = resolveWorkerScriptUrl(this.blobUrl);
+        if (scriptUrl === null || scriptUrl === undefined) {
           this.cleanupWorker();
-          if (this.running && this.fallbackTimerId === null) {
-            this.fallbackTimerId = setInterval(onTick, safeInterval);
-          }
-        };
-        this.worker.postMessage({ command: 'start', intervalMs: safeInterval });
-        return;
+        } else {
+          this.worker = new Worker(scriptUrl as string);
+          this.worker.onmessage = () => {
+            if (this.running) {
+              onTick();
+            }
+          };
+          this.worker.onerror = () => {
+            this.cleanupWorker();
+            if (this.running && this.fallbackTimerId === null) {
+              this.fallbackTimerId = setInterval(onTick, safeInterval);
+            }
+          };
+          this.worker.postMessage({ command: 'start', intervalMs: safeInterval });
+          return;
+        }
       } catch {
         this.cleanupWorker();
       }
