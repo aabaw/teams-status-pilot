@@ -71,6 +71,14 @@ export function buildPillSummary(
   }
 
   if (telemetry.scheduleDormant) {
+    if (telemetry.effectiveStatus) {
+      const meta = PRESENCE_META[telemetry.effectiveStatus];
+      return {
+        primary: meta.shortLabel,
+        secondary: 'Off-hours',
+        badgeStatus: telemetry.effectiveStatus,
+      };
+    }
     return {
       primary: 'Dormant',
       secondary: 'Off-hours',

@@ -52,6 +52,7 @@ export function createDefaultState(): PilotState {
     schemaVersion: SCHEMA_VERSION,
     mode: 'off',
     fixedStatus: 'Available',
+    fixedNote: '',
     simulation: {
       availablePercent: 80,
       minBreakMinutes: 3,
@@ -71,6 +72,7 @@ export function createDefaultState(): PilotState {
     macros: createDefaultMacros(),
     schedule: {
       source: 'disabled',
+      offHoursBehavior: 'release',
       manualDays: createDefaultWeekSchedule(),
       synced: {
         lastSyncedAt: null,
@@ -104,6 +106,7 @@ export function createDefaultState(): PilotState {
         offsetY: 20,
       },
       heartbeatSeconds: 45,
+      pinNotesWhenMessaged: true,
     },
   };
 }

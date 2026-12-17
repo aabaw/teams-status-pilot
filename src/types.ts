@@ -92,6 +92,7 @@ export interface DaySchedule {
 }
 
 export type ScheduleSource = 'disabled' | 'teams-sync' | 'manual';
+export type OffHoursBehavior = 'release' | 'offline' | 'away';
 
 export interface LunchConfig {
   enabled: boolean;
@@ -110,6 +111,7 @@ export interface SyncedWorkHours {
 
 export interface ScheduleConfig {
   source: ScheduleSource;
+  offHoursBehavior: OffHoursBehavior;
   manualDays: Record<DayOfWeek, DaySchedule>;
   synced: SyncedWorkHours;
   lunch: LunchConfig;
@@ -154,12 +156,14 @@ export interface UiConfig {
   activeTab: PilotTab;
   pillPosition: PillPosition;
   heartbeatSeconds: number;
+  pinNotesWhenMessaged: boolean;
 }
 
 export interface PilotState {
   schemaVersion: number;
   mode: PilotMode;
   fixedStatus: PresenceStatus;
+  fixedNote: string;
   simulation: SimulationConfig;
   timedOverride: TimedOverrideState;
   macros: StatusMacro[];

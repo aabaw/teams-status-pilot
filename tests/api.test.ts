@@ -5,8 +5,15 @@ import {
   scanStorageForPresenceToken,
   scorePresenceJwt,
   setCapturedAuthForTests,
+  tryCaptureTokenFromBrowserStorage,
 } from '../src/api/interceptor';
-import { publishPresenceNote, pushForcedAvailability } from '../src/api/presenceClient';
+import {
+  buildAvailabilityPayload,
+  formatNoteMessage,
+  publishPresenceNote,
+  pushForcedAvailability,
+  resetForcedAvailability,
+} from '../src/api/presenceClient';
 import {
   canAttemptAutoRecovery,
   recordRecoveryAttempt,
@@ -150,6 +157,7 @@ describe('presenceClient and multi-source token discovery', () => {
   });
 
   it('returns an informative error before a Teams token has been captured', async () => {
+    expect(tryCaptureTokenFromBrowserStorage()).toBeNull();
     const res = await pushForcedAvailability('Available');
     expect(res.ok).toBe(false);
     expect(res.httpStatus).toBe(0);
@@ -234,5 +242,73 @@ describe('presenceClient and multi-source token discovery', () => {
     expect(captured?.token).toBe(validPresenceJwt);
     expect(captured?.source).toBe('storage');
     expect(captured?.baseUrl).toBe('https://teams.cloud.microsoft/ups/emea');
+  });
+  it('sends OffWork activity for Offline status and resets presence with {}', async () => {
+    expect(buildAvailabilityPayload('Busy')).toEqual({ availability: 'Busy' });
+    expect(buildAvailabilityPayload('Offline')).toEqual({
+      availability: 'Offline',
+      activity: 'OffWork',
+    });
+    expect(formatNoteMessage('Out for lunch', true)).toBe('Out for lunch<pinnednote></pinnednote>');
+    expect(formatNoteMessage('Out for lunch', false)).toBe('Out for lunch');
+
+    const calls: Array<{ url: string; body: string }> = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), body: String(init?.body ?? '') });
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+
+    setCapturedAuthForTests({
+      presence: {
+        token: 'mock-presence-bearer-token-1234567890',
+        baseUrl: 'https://teams.cloud.microsoft/ups/emea',
+        endpointId: null,
+        sessionId: null,
+        clientVersion: null,
+        source: 'storage',
+        capturedAt: 1000,
+      },
+      fetchImpl: mockFetch,
+    });
+
+    const offlineRes = await pushForcedAvailability('Offline');
+    expect(offlineRes.ok).toBe(true);
+    expect(calls[0]?.body).toBe(JSON.stringify({ availability: 'Offline', activity: 'OffWork' }));
+
+    const resetRes = await resetForcedAvailability();
+    expect(resetRes.ok).toBe(true);
+    expect(calls[1]?.body).toBe('{}');
+  });
+
+  it('probes /ups/amer fallback if unconfirmed /ups/emea returns 404', async () => {
+    const attemptedUrls: string[] = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      attemptedUrls.push(url);
+      if (url.includes('/ups/emea/')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+
+    setCapturedAuthForTests({
+      presence: {
+        token: 'mock-presence-bearer-token-1234567890',
+        baseUrl: 'https://teams.cloud.microsoft/ups/emea',
+        endpointId: null,
+        sessionId: null,
+        clientVersion: null,
+        source: 'storage',
+        capturedAt: 1000,
+      },
+      fetchImpl: mockFetch,
+    });
+
+    const res = await pushForcedAvailability('Busy');
+    expect(res.ok).toBe(true);
+    expect(attemptedUrls).toEqual([
+      'https://teams.cloud.microsoft/ups/emea/v1/me/forceavailability/',
+      'https://teams.cloud.microsoft/ups/amer/v1/me/forceavailability/',
+    ]);
   });
 });

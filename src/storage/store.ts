@@ -1,5 +1,6 @@
 import {
   type BaseMode,
+  type OffHoursBehavior,
   PRESENCE_STATUSES,
   type PilotMode,
   type PilotState,
@@ -26,6 +27,10 @@ function clampInt(value: number, min: number, max: number, fallback: number): nu
     return fallback;
   }
   return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+function isValidOffHoursBehavior(value: unknown): value is OffHoursBehavior {
+  return value === 'release' || value === 'offline' || value === 'away';
 }
 
 function isValidStatus(value: unknown): value is PresenceStatus {
@@ -85,11 +90,18 @@ function normalizeState(raw: Partial<PilotState> | null | undefined, now = Date.
       180,
       defaults.ui.heartbeatSeconds,
     ),
+    pinNotesWhenMessaged:
+      typeof rawUi.pinNotesWhenMessaged === 'boolean'
+        ? rawUi.pinNotesWhenMessaged
+        : defaults.ui.pinNotesWhenMessaged,
   };
 
   const rawSchedule: Partial<ScheduleConfig> = raw.schedule ?? {};
   const schedule: ScheduleConfig = {
     source: rawSchedule.source ?? defaults.schedule.source,
+    offHoursBehavior: isValidOffHoursBehavior(rawSchedule.offHoursBehavior)
+      ? rawSchedule.offHoursBehavior
+      : defaults.schedule.offHoursBehavior,
     manualDays: {
       ...defaults.schedule.manualDays,
       ...(rawSchedule.manualDays ?? {}),
@@ -155,6 +167,7 @@ function normalizeState(raw: Partial<PilotState> | null | undefined, now = Date.
     schemaVersion: SCHEMA_VERSION,
     mode,
     fixedStatus: isValidStatus(raw.fixedStatus) ? raw.fixedStatus : defaults.fixedStatus,
+    fixedNote: typeof raw.fixedNote === 'string' ? raw.fixedNote : defaults.fixedNote,
     simulation,
     timedOverride,
     macros,
@@ -221,11 +234,12 @@ export class PilotStore {
     }));
   }
 
-  setFixedStatus(status: PresenceStatus, activateFixedMode = true): PilotState {
+  setFixedStatus(status: PresenceStatus, activateFixedMode = true, note = ''): PilotState {
     return this.update((current) => ({
       ...current,
       mode: activateFixedMode ? 'fixed' : current.mode,
       fixedStatus: status,
+      fixedNote: note.trim(),
       timedOverride: activateFixedMode
         ? { ...current.timedOverride, active: false }
         : current.timedOverride,

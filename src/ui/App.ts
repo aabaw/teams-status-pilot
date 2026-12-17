@@ -6,6 +6,7 @@ import {
   type BaseMode,
   type CornerAnchor,
   type DayOfWeek,
+  type OffHoursBehavior,
   PRESENCE_META,
   PRESENCE_STATUSES,
   type PilotState,
@@ -58,6 +59,7 @@ export class PilotWidget {
   private tabButtons = new Map<PilotTab, HTMLButtonElement>();
 
   private detachTheme: (() => void) | null = null;
+  private detachShortcut: (() => void) | null = null;
   private unsubStore: (() => void) | null = null;
   private unsubTelemetry: (() => void) | null = null;
   private uiTickId: number | null = null;
@@ -113,6 +115,7 @@ export class PilotWidget {
       this.uiTickId = null;
     }
     this.detachTheme?.();
+    this.detachShortcut?.();
     this.unsubStore?.();
     this.unsubTelemetry?.();
     this.hostEl?.remove();
@@ -359,20 +362,47 @@ export class PilotWidget {
       .join('|');
     const daySig = DAY_LABELS.map(({ day }) => {
       const d = state.schedule.manualDays[day];
-      return `${day}:${d.enabled ? 1 : 0}`;
+      return `${day}:${d.enabled ? 1 : 0}:${d.startTime}-${d.endTime}`;
     }).join(',');
+    const sim = state.simulation;
+    const simSig = [
+      sim.availablePercent,
+      sim.minBreakMinutes,
+      sim.maxBreakMinutes,
+      sim.smartInputYield ? 1 : 0,
+      sim.pauseDuringCalls ? 1 : 0,
+    ].join(':');
+    const lunch = state.schedule.lunch;
+    const lunchSig = [
+      lunch.enabled ? 1 : 0,
+      lunch.startTime,
+      lunch.endTime,
+      lunch.status,
+      lunch.jitterMinutes,
+    ].join(':');
 
     return [
       state.ui.minimized ? 'min' : 'open',
       state.ui.activeTab,
+      state.ui.pillPosition.corner,
+      state.ui.autoHideOnScreenShare ? 1 : 0,
+      state.ui.pinNotesWhenMessaged ? 1 : 0,
+      state.ui.toggleShortcut,
+      state.ui.heartbeatSeconds,
       state.mode,
       state.fixedStatus,
+      state.fixedNote,
+      simSig,
       state.timedOverride.active ? state.timedOverride.startedAt : 0,
       state.schedule.source,
+      state.schedule.offHoursBehavior,
       state.schedule.synced.lastSyncedAt ?? 0,
-      state.schedule.lunch.enabled ? 'L1' : 'L0',
+      lunchSig,
       daySig,
       macroSig,
+      state.sessionGuard.autoRecoverSession ? 1 : 0,
+      state.sessionGuard.captureDiagnostics ? 1 : 0,
+      state.sessionGuard.preferredAccountHint,
       this.editingMacroId ?? '',
       this.statusFeedback ?? '',
     ].join('::');
@@ -486,6 +516,18 @@ export class PilotWidget {
       return;
     }
 
+    if (state.mode !== 'off' && telemetry.scheduleDormant) {
+      this.bannerEl.hidden = false;
+      if (state.schedule.offHoursBehavior === 'offline') {
+        this.bannerEl.textContent = 'Outside working hours - holding Appear offline.';
+      } else if (state.schedule.offHoursBehavior === 'away') {
+        this.bannerEl.textContent = 'Outside working hours - holding Appear away.';
+      } else {
+        this.bannerEl.textContent = 'Outside working hours - released to native Teams.';
+      }
+      return;
+    }
+
     if (
       state.mode === 'simulation' &&
       telemetry.nextTransitionAt !== null &&
@@ -579,6 +621,22 @@ export class PilotWidget {
       }
 
       fixedSec.append(lbl, grid);
+      if (state.mode === 'off') {
+        const resetRow = document.createElement('div');
+        resetRow.className = 'tsp-row';
+        const resetHint = document.createElement('span');
+        resetHint.className = 'tsp-row-hint';
+        resetHint.textContent = 'Clear any manual override held by Teams';
+        const resetStatusBtn = document.createElement('button');
+        resetStatusBtn.type = 'button';
+        resetStatusBtn.className = 'tsp-chip';
+        resetStatusBtn.textContent = 'Reset Status';
+        resetStatusBtn.addEventListener('click', () => {
+          void this.engine.resetNativePresenceNow();
+        });
+        resetRow.append(resetHint, resetStatusBtn);
+        fixedSec.appendChild(resetRow);
+      }
       container.appendChild(fixedSec);
     }
 
@@ -854,7 +912,7 @@ export class PilotWidget {
           });
           return;
         }
-        this.store.setFixedStatus(macro.status, true);
+        this.store.setFixedStatus(macro.status, true, macro.note);
       });
 
       actions.append(editBtn, delBtn, runBtn);
@@ -961,6 +1019,48 @@ export class PilotWidget {
     }
     srcSection.append(lbl, seg);
     container.appendChild(srcSection);
+
+    if (state.schedule.source !== 'disabled') {
+      const offCard = document.createElement('div');
+      offCard.className = 'tsp-card';
+
+      const offRow = document.createElement('div');
+      offRow.className = 'tsp-row';
+
+      const offText = document.createElement('div');
+      offText.className = 'tsp-row-text';
+      const offTitle = document.createElement('span');
+      offTitle.className = 'tsp-row-title';
+      offTitle.textContent = 'Outside Working Hours';
+      const offHint = document.createElement('span');
+      offHint.className = 'tsp-row-hint';
+      offHint.textContent = 'Action when outside active schedule';
+      offText.append(offTitle, offHint);
+
+      const offSelect = document.createElement('select');
+      offSelect.className = 'tsp-select';
+      const behaviors: readonly { id: OffHoursBehavior; label: string }[] = [
+        { id: 'release', label: 'Native Teams (idle)' },
+        { id: 'offline', label: 'Appear offline' },
+        { id: 'away', label: 'Appear away' },
+      ];
+      for (const b of behaviors) {
+        const opt = document.createElement('option');
+        opt.value = b.id;
+        opt.textContent = b.label;
+        opt.selected = state.schedule.offHoursBehavior === b.id;
+        offSelect.appendChild(opt);
+      }
+      offSelect.addEventListener('change', () => {
+        this.store.updateSchedule({
+          offHoursBehavior: offSelect.value as OffHoursBehavior,
+        });
+      });
+
+      offRow.append(offText, offSelect);
+      offCard.appendChild(offRow);
+      container.appendChild(offCard);
+    }
 
     if (state.schedule.source === 'teams-sync') {
       const syncCard = document.createElement('div');
@@ -1183,6 +1283,7 @@ export class PilotWidget {
     hkLbl.textContent = 'Cloak shortcut';
     const hkInput = document.createElement('input');
     hkInput.type = 'text';
+    hkInput.dataset.role = 'shortcut-input';
     hkInput.className = 'tsp-input';
     hkInput.style.width = '128px';
     hkInput.value = state.ui.toggleShortcut;
@@ -1223,7 +1324,14 @@ export class PilotWidget {
     });
     cornerRow.append(cLbl, cSelect);
 
-    cloakCard.append(autoHideRow, hotkeyRow, cornerRow);
+    const pinNotesRow = this.createCheckboxRow(
+      'Pin status notes in chats',
+      'Show active macro/timer notes when coworkers message you',
+      state.ui.pinNotesWhenMessaged,
+      (checked) => this.store.updateUi({ pinNotesWhenMessaged: checked }),
+    );
+
+    cloakCard.append(autoHideRow, pinNotesRow, hotkeyRow, cornerRow);
     container.appendChild(cloakCard);
 
     const sessionCard = document.createElement('div');
@@ -1353,7 +1461,7 @@ export class PilotWidget {
       this.refreshAll(true);
       return;
     }
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    if (typeof navigator.clipboard?.writeText === 'function') {
       void navigator.clipboard.writeText(payload).then(() => {
         this.statusFeedback = 'Copied diagnostics JSON to clipboard.';
         this.refreshAll(true);
@@ -1365,20 +1473,25 @@ export class PilotWidget {
   }
 
   private installKeyboardShortcut(): void {
-    window.addEventListener(
-      'keydown',
-      (event: KeyboardEvent) => {
-        const shortcut = this.store.getState().ui.toggleShortcut;
-        if (!matchesShortcut(event, shortcut)) {
-          return;
-        }
-        event.preventDefault();
-        event.stopPropagation();
-        const current = this.store.getState().ui;
-        this.store.updateUi({ hidden: !current.hidden });
-      },
-      true,
-    );
+    this.detachShortcut?.();
+    const onKeyDown = (event: KeyboardEvent): void => {
+      const activeInShadow = this.shadow?.activeElement as HTMLElement | null | undefined;
+      if (activeInShadow?.dataset?.role === 'shortcut-input') {
+        return;
+      }
+      const shortcut = this.store.getState().ui.toggleShortcut;
+      if (!matchesShortcut(event, shortcut)) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      const current = this.store.getState().ui;
+      this.store.updateUi({ hidden: !current.hidden });
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    this.detachShortcut = () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
   }
 
   private registerExtensionMenus(): void {

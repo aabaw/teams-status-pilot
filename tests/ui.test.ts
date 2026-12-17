@@ -69,6 +69,17 @@ describe('UI formatters and pill summary', () => {
       badgeStatus: null,
     });
 
+    expect(
+      buildPillSummary(
+        state,
+        createBaseTelemetry({ scheduleDormant: true, effectiveStatus: 'Offline' }),
+      ),
+    ).toEqual({
+      primary: 'Offline',
+      secondary: 'Off-hours',
+      badgeStatus: 'Offline',
+    });
+
     state.mode = 'timed';
     state.timedOverride = {
       active: true,

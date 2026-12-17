@@ -29,12 +29,31 @@ export interface JwtMetadata {
   exp: number | null;
 }
 
-const DEFAULT_PRESENCE_BASE_URL = 'https://teams.cloud.microsoft/ups/emea';
+const FALLBACK_TEAMS_ORIGIN = 'https://teams.cloud.microsoft';
+const DEFAULT_UPS_REGION = 'emea';
+
+function getActiveTeamsOrigin(): string {
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    const host = window.location.hostname;
+    if (
+      host.endsWith('teams.cloud.microsoft') ||
+      host.endsWith('teams.microsoft.com') ||
+      host.endsWith('teams.live.com')
+    ) {
+      return window.location.origin;
+    }
+  }
+  return FALLBACK_TEAMS_ORIGIN;
+}
+
+function getDefaultPresenceBaseUrl(): string {
+  return `${getActiveTeamsOrigin()}/ups/${DEFAULT_UPS_REGION}`;
+}
 const FRESH_TOKEN_TTL_MS = 10 * 60_000;
 const EXPIRY_SAFETY_BUFFER_MS = 20_000;
 const JWT_PATTERN = /eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}/g;
 const UPS_URL_PATTERN = /https:\/\/teams\.(?:cloud\.microsoft|microsoft\.com)\/ups\/[a-z0-9-]+/i;
-const ENDPOINT_ID_PATTERN = /"endpointId"\s*:\s*"([0-9a-fA-F-]{32,36})"/;
+const ENDPOINT_ID_PATTERN = /"(?:endpointId|x-ms-endpoint-id)"\s*:\s*"([0-9a-fA-F-]{32,36})"/i;
 
 const CALL_ACTIVITIES = new Set([
   'InACall',
@@ -66,11 +85,14 @@ let lastIdbScanAt = 0;
 let currentCallbacks: InterceptorCallbacks = {};
 const observedWorkers = new WeakSet<object>();
 
-function getTargetWindow(): Window & typeof globalThis {
+function getOptionalTargetWindow(): (Window & typeof globalThis) | null {
   if (typeof unsafeWindow !== 'undefined') {
     return unsafeWindow;
   }
-  return window;
+  if (typeof window !== 'undefined') {
+    return window;
+  }
+  return null;
 }
 
 function extractRequestUrl(input: RequestInfo | URL): string {
@@ -151,7 +173,7 @@ function isWorkHoursUrl(url: string): boolean {
 
 export function derivePresenceBaseUrl(url: string, fallbackBase?: string | null): string {
   try {
-    const parsed = new URL(url, 'https://teams.cloud.microsoft');
+    const parsed = new URL(url, getActiveTeamsOrigin());
     const upsMatch = /^(https?:\/\/[^/]+\/ups\/[^/]+)/.exec(parsed.toString());
     if (upsMatch?.[1]) {
       return upsMatch[1];
@@ -162,7 +184,7 @@ export function derivePresenceBaseUrl(url: string, fallbackBase?: string | null)
   } catch {
     // Keep fallback if URL parsing fails
   }
-  return fallbackBase ?? discoveredUpsBaseUrl ?? DEFAULT_PRESENCE_BASE_URL;
+  return fallbackBase ?? discoveredUpsBaseUrl ?? getDefaultPresenceBaseUrl();
 }
 
 function cleanBearerString(candidate: unknown): string | null {
@@ -272,7 +294,7 @@ function buildCapturedAuth(
 ): CapturedPresenceAuth {
   return {
     token,
-    baseUrl: latestPresenceAuth?.baseUrl ?? discoveredUpsBaseUrl ?? DEFAULT_PRESENCE_BASE_URL,
+    baseUrl: latestPresenceAuth?.baseUrl ?? discoveredUpsBaseUrl ?? getDefaultPresenceBaseUrl(),
     endpointId: latestPresenceAuth?.endpointId ?? discoveredEndpointId ?? null,
     sessionId: latestPresenceAuth?.sessionId ?? null,
     clientVersion: latestPresenceAuth?.clientVersion ?? null,
@@ -478,18 +500,28 @@ function inspectStructuredPayload(
   return null;
 }
 
-function hasFreshHighConfidenceToken(): boolean {
+function isCurrentTokenUsable(nowMs = Date.now()): boolean {
   if (!latestPresenceAuth) {
     return false;
   }
-  if (Date.now() - latestPresenceAuth.capturedAt > FRESH_TOKEN_TTL_MS) {
+  if (nowMs - latestPresenceAuth.capturedAt > FRESH_TOKEN_TTL_MS) {
     return false;
   }
   const meta = decodeJwtMetadata(latestPresenceAuth.token);
-  if (meta.exp !== null && meta.exp * 1000 <= Date.now() + 60_000) {
+  if (meta.exp !== null && meta.exp * 1000 <= nowMs + 60_000) {
     return false;
   }
   return true;
+}
+
+function hasFreshHighConfidenceToken(): boolean {
+  if (!latestPresenceAuth || !isCurrentTokenUsable()) {
+    return false;
+  }
+  if (latestPresenceAuth.source === 'fetch') {
+    return true;
+  }
+  return scorePresenceJwt(latestPresenceAuth.token) >= 90;
 }
 
 function hookWorkerMessaging(targetWin: Window & typeof globalThis): void {
@@ -659,20 +691,60 @@ export function tryCaptureTokenFromBrowserStorage(targetWin?: Window): CapturedP
   if (hasFreshHighConfidenceToken()) {
     return latestPresenceAuth;
   }
-  const win = (targetWin ?? getTargetWindow()) as Window & typeof globalThis;
-  const found = scanStorageForPresenceToken([win.sessionStorage, win.localStorage]);
-  if (found) {
-    latestPresenceAuth = found;
-    currentCallbacks.onPresenceToken?.(found);
+  if (!isCurrentTokenUsable()) {
+    latestPresenceAuth = null;
+  }
+  const win = (targetWin ?? getOptionalTargetWindow()) as (Window & typeof globalThis) | null;
+  if (!win) {
     return latestPresenceAuth;
   }
 
-  void scanIndexedDbForToken(win);
+  let sessionStore: Storage | null = null;
+  let localStore: Storage | null = null;
+  try {
+    sessionStore = win.sessionStorage;
+  } catch {
+    sessionStore = null;
+  }
+  try {
+    localStore = win.localStorage;
+  } catch {
+    localStore = null;
+  }
+
+  const found = scanStorageForPresenceToken([sessionStore, localStore]);
+  if (found) {
+    const existingScore = latestPresenceAuth ? scorePresenceJwt(latestPresenceAuth.token) : -1;
+    const foundScore = scorePresenceJwt(found.token);
+    if (!latestPresenceAuth || foundScore >= existingScore) {
+      latestPresenceAuth = found;
+      currentCallbacks.onPresenceToken?.(found);
+    }
+  }
+
+  if (!hasFreshHighConfidenceToken()) {
+    void scanIndexedDbForToken(win);
+  }
   return latestPresenceAuth;
 }
 
 export function invalidateCapturedPresenceAuth(): void {
   latestPresenceAuth = null;
+}
+
+export function hasConfirmedUpsBaseUrl(): boolean {
+  return discoveredUpsBaseUrl !== null || latestPresenceAuth?.source === 'fetch';
+}
+
+export function setDiscoveredUpsBaseUrl(baseUrl: string): void {
+  const clean = baseUrl.replace(/\/+$/, '');
+  discoveredUpsBaseUrl = clean;
+  if (latestPresenceAuth) {
+    latestPresenceAuth = {
+      ...latestPresenceAuth,
+      baseUrl: clean,
+    };
+  }
 }
 
 function tryExtractEndpointId(
@@ -795,7 +867,10 @@ export function installInterceptors(callbacks: InterceptorCallbacks = {}): void 
   }
   installed = true;
 
-  const targetWin = getTargetWindow();
+  const targetWin = getOptionalTargetWindow();
+  if (typeof targetWin?.fetch !== 'function') {
+    return;
+  }
   nativeFetchRef = targetWin.fetch.bind(targetWin);
 
   targetWin.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -883,8 +958,11 @@ export function getNativeFetch(): typeof fetch {
   if (nativeFetchRef) {
     return nativeFetchRef;
   }
-  const targetWin = getTargetWindow();
-  return targetWin.fetch.bind(targetWin);
+  const targetWin = getOptionalTargetWindow();
+  if (typeof targetWin?.fetch === 'function') {
+    return targetWin.fetch.bind(targetWin);
+  }
+  return globalThis.fetch.bind(globalThis);
 }
 
 export function getCapturedPresenceAuth(): CapturedPresenceAuth | null {
@@ -902,6 +980,10 @@ export function setCapturedAuthForTests(params: {
 }): void {
   if ('presence' in params) {
     latestPresenceAuth = params.presence ?? null;
+    if (params.presence === null) {
+      discoveredUpsBaseUrl = null;
+      discoveredEndpointId = null;
+    }
   }
   if ('graph' in params) {
     latestGraphAuth = params.graph ?? null;

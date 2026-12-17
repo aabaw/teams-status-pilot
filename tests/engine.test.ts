@@ -227,6 +227,87 @@ describe('PilotEngine stateMachine', () => {
     expect(pushed).toEqual(['Available', 'Busy']);
     expect(engine.getTelemetry().effectiveStatus).toBe('Busy');
   });
+  it('re-checks token validity per tick and resets forced status when turned off', async () => {
+    const clock = new Date(2026, 11, 17, 11, 0, 0).getTime();
+    let tokenValid = true;
+    let hasTokenCalls = 0;
+    let resetCalls = 0;
+    const notes: string[] = [];
+
+    const store = new PilotStore();
+    const engine = new PilotEngine(store, {
+      now: () => clock,
+      hasPresenceToken: () => {
+        hasTokenCalls += 1;
+        return tokenValid;
+      },
+      pushPresence: vi.fn(async () => ({ ok: true, httpStatus: 200, error: null })),
+      resetPresence: vi.fn(async () => {
+        resetCalls += 1;
+        return { ok: true, httpStatus: 200, error: null };
+      }),
+      publishNote: vi.fn(async (msg: string) => {
+        notes.push(msg);
+        return { ok: true, httpStatus: 200, error: null };
+      }),
+    });
+
+    store.setFixedStatus('DoNotDisturb', true, 'Heads down');
+    await engine.tick(true);
+    expect(engine.getTelemetry().tokenCaptured).toBe(true);
+    expect(notes).toEqual(['Heads down']);
+
+    // Simulate token expiring after 1 hour: engine must call hasPresenceToken again
+    tokenValid = false;
+    const callsBeforeExpiryTick = hasTokenCalls;
+    await engine.tick(false);
+    expect(hasTokenCalls).toBeGreaterThan(callsBeforeExpiryTick);
+    expect(engine.getTelemetry().tokenCaptured).toBe(false);
+
+    // Token refreshes, then user turns Pilot Off -> clears note and resets forced lock
+    tokenValid = true;
+    store.setMode('off');
+    await engine.tick(true);
+    expect(notes).toEqual(['Heads down', '']);
+    expect(resetCalls).toBe(1);
+  });
+  it('supports release, offline, and away behaviors during off-hours', async () => {
+    const nightClock = new Date(2026, 11, 17, 22, 0, 0).getTime();
+    const pushed: PresenceStatus[] = [];
+    let resets = 0;
+
+    const store = new PilotStore();
+    store.updateSchedule({ source: 'manual', offHoursBehavior: 'offline' });
+    store.setMode('simulation');
+
+    const engine = new PilotEngine(store, {
+      now: () => nightClock,
+      hasPresenceToken: () => true,
+      pushPresence: vi.fn(async (status: PresenceStatus) => {
+        pushed.push(status);
+        return { ok: true, httpStatus: 200, error: null };
+      }),
+      resetPresence: vi.fn(async () => {
+        resets += 1;
+        return { ok: true, httpStatus: 200, error: null };
+      }),
+    });
+
+    await engine.tick(true);
+    expect(engine.getTelemetry().scheduleDormant).toBe(true);
+    expect(engine.getTelemetry().effectiveStatus).toBe('Offline');
+    expect(pushed).toEqual(['Offline']);
+
+    store.updateSchedule({ offHoursBehavior: 'away' });
+    await engine.tick(true);
+    expect(engine.getTelemetry().effectiveStatus).toBe('Away');
+    expect(pushed).toEqual(['Offline', 'Away']);
+
+    store.updateSchedule({ offHoursBehavior: 'release' });
+    await engine.tick(true);
+    expect(engine.getTelemetry().effectiveStatus).toBeNull();
+    expect(resets).toBe(1);
+  });
 });
 
 describe('resolveWorkerScriptUrl Trusted Types', () => {

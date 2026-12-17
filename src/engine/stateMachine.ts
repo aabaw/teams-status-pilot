@@ -3,6 +3,7 @@ import {
   type PresenceApiResult,
   publishPresenceNote,
   pushForcedAvailability,
+  resetForcedAvailability,
 } from '../api/presenceClient';
 import type { PilotStore } from '../storage/store';
 import type { PilotState, PresenceStatus, RuntimeTelemetry } from '../types';
@@ -14,7 +15,12 @@ export type TelemetryListener = (telemetry: RuntimeTelemetry) => void;
 
 export interface EngineDependencies {
   pushPresence?: (status: PresenceStatus) => Promise<PresenceApiResult>;
-  publishNote?: (message: string, expiresAt: number | null) => Promise<PresenceApiResult>;
+  resetPresence?: () => Promise<PresenceApiResult>;
+  publishNote?: (
+    message: string,
+    expiresAt: number | null,
+    pinWhenMessaged?: boolean,
+  ) => Promise<PresenceApiResult>;
   hasPresenceToken?: () => boolean;
   now?: () => number;
   random?: RandomSource;
@@ -23,6 +29,19 @@ export interface EngineDependencies {
 
 const DEFAULT_TICK_MS = 5_000;
 const USER_INPUT_THROTTLE_MS = 3_000;
+const WIDGET_HOST_ID = 'tsp-shadow-host';
+
+function isEventInsidePilotWidget(event: Event): boolean {
+  if (typeof event.composedPath === 'function') {
+    for (const target of event.composedPath()) {
+      if (target instanceof Element && target.id === WIDGET_HOST_ID) {
+        return true;
+      }
+    }
+  }
+  const direct = event.target;
+  return direct instanceof Element && direct.id === WIDGET_HOST_ID;
+}
 
 export class PilotEngine {
   private readonly store: PilotStore;
@@ -30,9 +49,11 @@ export class PilotEngine {
   private readonly timer = new WorkerTimer();
   private readonly listeners = new Set<TelemetryListener>();
   private readonly pushPresenceFn: (status: PresenceStatus) => Promise<PresenceApiResult>;
+  private readonly resetPresenceFn: () => Promise<PresenceApiResult>;
   private readonly publishNoteFn: (
     message: string,
     expiresAt: number | null,
+    pinWhenMessaged?: boolean,
   ) => Promise<PresenceApiResult>;
   private readonly hasTokenFn: () => boolean;
   private readonly nowFn: () => number;
@@ -42,7 +63,7 @@ export class PilotEngine {
   private removeInputListeners: (() => void) | null = null;
   private lastPushedStatus: PresenceStatus | null = null;
   private activePublishedNoteKey: string | null = null;
-  private hadPublishedTimedNote = false;
+  private hadPublishedNote = false;
   private lastInputHandledAt = 0;
   private activeTickPromise: Promise<void> | null = null;
   private pendingRerun = false;
@@ -65,6 +86,7 @@ export class PilotEngine {
     this.store = store;
     this.simulator = new HumanSimulator(deps.random);
     this.pushPresenceFn = deps.pushPresence ?? pushForcedAvailability;
+    this.resetPresenceFn = deps.resetPresence ?? resetForcedAvailability;
     this.publishNoteFn = deps.publishNote ?? publishPresenceNote;
     this.hasTokenFn = deps.hasPresenceToken ?? (() => getCapturedPresenceAuth() !== null);
     this.nowFn = deps.now ?? Date.now;
@@ -148,6 +170,9 @@ export class PilotEngine {
     }
     this.lastInputHandledAt = now;
 
+    if (this.telemetry.scheduleDormant || this.telemetry.inLunchWindow) {
+      return;
+    }
     const state = this.store.getState();
     if (state.mode !== 'simulation') {
       return;
@@ -156,6 +181,17 @@ export class PilotEngine {
     if (snappedBack) {
       void this.tick(true);
     }
+  }
+
+  async resetNativePresenceNow(): Promise<PresenceApiResult> {
+    const res = await this.resetPresenceFn();
+    if (res.ok) {
+      this.lastPushedStatus = null;
+      this.updateTelemetry({ lastError: null });
+    } else {
+      this.updateTelemetry({ lastError: res.error });
+    }
+    return res;
   }
 
   async tick(forcePush = false): Promise<void> {
@@ -194,17 +230,12 @@ export class PilotEngine {
     let shouldForcePush = initialForcePush;
     const now = this.nowFn();
     let state = this.store.getState();
-    const tokenCaptured = this.telemetry.tokenCaptured || this.hasTokenFn();
+    const tokenCaptured = this.hasTokenFn();
 
     if (
       state.mode === 'timed' &&
       (!state.timedOverride.active || now >= state.timedOverride.expiresAt)
     ) {
-      if (this.hadPublishedTimedNote && tokenCaptured) {
-        await this.publishNoteFn('', null);
-      }
-      this.hadPublishedTimedNote = false;
-      this.activePublishedNoteKey = null;
       this.suppressStoreEcho = true;
       try {
         state = this.store.clearTimedOverride();
@@ -212,12 +243,6 @@ export class PilotEngine {
         this.suppressStoreEcho = false;
       }
       shouldForcePush = true;
-    }
-
-    if (state.mode !== 'timed' && this.hadPublishedTimedNote && tokenCaptured) {
-      await this.publishNoteFn('', null);
-      this.hadPublishedTimedNote = false;
-      this.activePublishedNoteKey = null;
     }
 
     const resolved = this.resolveTarget(state, now);
@@ -230,27 +255,30 @@ export class PilotEngine {
       nextTransitionAt: resolved.nextTransitionAt,
     });
 
+    const desiredNote = this.resolveDesiredNote(
+      state,
+      resolved.status !== null && !resolved.scheduleDormant,
+    );
+    const needsNoteSync =
+      desiredNote === null
+        ? this.hadPublishedNote
+        : this.activePublishedNoteKey !== desiredNote.key;
+
     if (!resolved.status) {
+      if (tokenCaptured && needsNoteSync) {
+        await this.syncPublishedNote(null);
+      }
+      if (this.lastPushedStatus !== null && tokenCaptured) {
+        await this.resetPresenceFn().catch(() => {
+          // Best-effort release back to native Teams presence
+        });
+      }
       this.lastPushedStatus = null;
       return;
     }
 
     if (!tokenCaptured) {
       return;
-    }
-
-    if (state.mode === 'timed' && state.timedOverride.note.trim().length > 0) {
-      const noteKey = `${state.timedOverride.startedAt}:${state.timedOverride.note}`;
-      if (this.activePublishedNoteKey !== noteKey) {
-        const noteRes = await this.publishNoteFn(
-          state.timedOverride.note,
-          state.timedOverride.expiresAt,
-        );
-        if (noteRes.ok) {
-          this.activePublishedNoteKey = noteKey;
-          this.hadPublishedTimedNote = true;
-        }
-      }
     }
 
     const heartbeatMs = state.ui.heartbeatSeconds * 1000;
@@ -268,9 +296,68 @@ export class PilotEngine {
         });
       } else {
         this.updateTelemetry({
+          tokenCaptured: this.hasTokenFn(),
           lastError: result.error,
         });
       }
+    }
+
+    if (needsNoteSync) {
+      await this.syncPublishedNote(desiredNote);
+    }
+  }
+
+  private resolveDesiredNote(
+    state: PilotState,
+    isActivelyManagingPresence: boolean,
+  ): { key: string; message: string; expiresAt: number | null; pin: boolean } | null {
+    if (!isActivelyManagingPresence) {
+      return null;
+    }
+    const pin = state.ui.pinNotesWhenMessaged;
+    if (state.mode === 'timed' && state.timedOverride.note.trim().length > 0) {
+      const msg = state.timedOverride.note.trim();
+      return {
+        key: `timed:${state.timedOverride.startedAt}:${pin ? 1 : 0}:${msg}`,
+        message: msg,
+        expiresAt: state.timedOverride.expiresAt,
+        pin,
+      };
+    }
+    if (state.mode === 'fixed' && state.fixedNote.trim().length > 0) {
+      const msg = state.fixedNote.trim();
+      return {
+        key: `fixed:${pin ? 1 : 0}:${msg}`,
+        message: msg,
+        expiresAt: null,
+        pin,
+      };
+    }
+    return null;
+  }
+
+  private async syncPublishedNote(
+    desired: { key: string; message: string; expiresAt: number | null; pin: boolean } | null,
+  ): Promise<void> {
+    if (!desired) {
+      if (this.hadPublishedNote) {
+        const clearRes = await this.publishNoteFn('', null, false);
+        if (clearRes.ok) {
+          this.hadPublishedNote = false;
+          this.activePublishedNoteKey = null;
+        }
+      }
+      return;
+    }
+
+    if (this.activePublishedNoteKey === desired.key) {
+      return;
+    }
+
+    const pubRes = await this.publishNoteFn(desired.message, desired.expiresAt, desired.pin);
+    if (pubRes.ok) {
+      this.activePublishedNoteKey = desired.key;
+      this.hadPublishedNote = true;
     }
   }
 
@@ -303,8 +390,14 @@ export class PilotEngine {
 
     const scheduleEval = evaluateSchedule(state.schedule, new Date(now));
     if (!scheduleEval.active) {
+      const offStatus: PresenceStatus | null =
+        state.schedule.offHoursBehavior === 'offline'
+          ? 'Offline'
+          : state.schedule.offHoursBehavior === 'away'
+            ? 'Away'
+            : null;
       return {
-        status: null,
+        status: offStatus,
         nextTransitionAt: null,
         scheduleDormant: true,
         inLunchWindow: false,
@@ -352,7 +445,10 @@ export class PilotEngine {
     if (typeof window === 'undefined' || this.removeInputListeners) {
       return;
     }
-    const onInput = (): void => {
+    const onInput = (event: Event): void => {
+      if (isEventInsidePilotWidget(event)) {
+        return;
+      }
       this.notifyUserInteraction();
     };
     const events = ['keydown', 'mousedown', 'pointerdown', 'wheel'] as const;

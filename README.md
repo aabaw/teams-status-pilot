@@ -16,7 +16,7 @@ timed macros.
   auto-expiring Teams status notes.
 - **Working Hours & Lunch Guardrail:** Run 24/7, sync work hours from Microsoft Teams / Graph, or
   configure a custom per-day schedule with an optional lunch break window and deterministic daily
-  jitter. Outside working hours, status pushes go dormant automatically.
+  jitter. Outside working hours, choose between releasing to native Teams, forcing `Appear offline`, or forcing `Appear away`.
 - **Fluent 2 Shadow-DOM UI & Auto-Hide:** Styled inside an open Shadow DOM root that tracks Teams
   Light, Dark, and High Contrast themes. Includes corner-snapping drag, auto-hide during screen
   sharing (`getDisplayMedia`), a configurable cloak hotkey (`Alt+Shift+P`), and Violentmonkey toolbar
