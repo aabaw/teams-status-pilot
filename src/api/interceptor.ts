@@ -4,6 +4,7 @@ export interface CapturedPresenceAuth {
   endpointId: string | null;
   sessionId: string | null;
   clientVersion: string | null;
+  source: 'fetch' | 'worker' | 'storage' | 'indexeddb';
   capturedAt: number;
 }
 
@@ -22,7 +23,19 @@ export interface InterceptorCallbacks {
   onAuthFailure?: (url: string, status: number) => void;
 }
 
+export interface JwtMetadata {
+  aud: string;
+  scp: string;
+  exp: number | null;
+}
+
 const DEFAULT_PRESENCE_BASE_URL = 'https://teams.cloud.microsoft/ups/emea';
+const FRESH_TOKEN_TTL_MS = 10 * 60_000;
+const EXPIRY_SAFETY_BUFFER_MS = 20_000;
+const JWT_PATTERN = /eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}/g;
+const UPS_URL_PATTERN = /https:\/\/teams\.(?:cloud\.microsoft|microsoft\.com)\/ups\/[a-z0-9-]+/i;
+const ENDPOINT_ID_PATTERN = /"endpointId"\s*:\s*"([0-9a-fA-F-]{32,36})"/;
+
 const CALL_ACTIVITIES = new Set([
   'InACall',
   'InAConferenceCall',
@@ -31,12 +44,27 @@ const CALL_ACTIVITIES = new Set([
   'UrgentInterruptionsOnly',
 ]);
 
+const NON_PRESENCE_AUDIENCES = [
+  'loki.delve.office.com',
+  'substrate.office.com',
+  'outlook.office.com',
+  'outlook.office365.com',
+  'sharepoint.com',
+  'onenote.com',
+  'Cortana',
+];
+
 let installed = false;
 let nativeFetchRef: typeof fetch | null = null;
 let latestPresenceAuth: CapturedPresenceAuth | null = null;
 let latestGraphAuth: CapturedGraphAuth | null = null;
+let discoveredUpsBaseUrl: string | null = null;
+let discoveredEndpointId: string | null = null;
 let activeShareStreams = 0;
+let idbScanInFlight = false;
+let lastIdbScanAt = 0;
 let currentCallbacks: InterceptorCallbacks = {};
+const observedWorkers = new WeakSet<object>();
 
 function getTargetWindow(): Window & typeof globalThis {
   if (typeof unsafeWindow !== 'undefined') {
@@ -93,7 +121,7 @@ function extractHeaderValue(
 
 function extractBearerToken(input: RequestInfo | URL, init?: RequestInit): string | null {
   const raw = extractHeaderValue(input, init, 'authorization');
-  if (!raw || !raw.startsWith('Bearer ')) {
+  if (!raw?.startsWith('Bearer ')) {
     return null;
   }
   const token = raw.slice('Bearer '.length).trim();
@@ -134,16 +162,526 @@ export function derivePresenceBaseUrl(url: string, fallbackBase?: string | null)
   } catch {
     // Keep fallback if URL parsing fails
   }
-  return fallbackBase ?? DEFAULT_PRESENCE_BASE_URL;
+  return fallbackBase ?? discoveredUpsBaseUrl ?? DEFAULT_PRESENCE_BASE_URL;
+}
+
+function cleanBearerString(candidate: unknown): string | null {
+  if (typeof candidate !== 'string') {
+    return null;
+  }
+  const trimmed = candidate.trim().replace(/^Bearer\s+/i, '');
+  if (trimmed.length < 24 || /\s/.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function decodeJwtMetadata(token: string): JwtMetadata {
+  const parts = token.split('.');
+  const payloadSegment = parts[1];
+  if (parts.length < 2 || !payloadSegment) {
+    return { aud: '', scp: '', exp: null };
+  }
+  try {
+    const b64 = payloadSegment.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const json = atob(`${b64}${pad}`);
+    const parsed = JSON.parse(json) as {
+      aud?: unknown;
+      scp?: unknown;
+      roles?: unknown;
+      exp?: unknown;
+    };
+    const aud = typeof parsed.aud === 'string' ? parsed.aud.toLowerCase() : '';
+    const scp =
+      typeof parsed.scp === 'string'
+        ? parsed.scp.toLowerCase()
+        : Array.isArray(parsed.roles)
+          ? parsed.roles.join(' ').toLowerCase()
+          : '';
+    const exp = typeof parsed.exp === 'number' && Number.isFinite(parsed.exp) ? parsed.exp : null;
+    return { aud, scp, exp };
+  } catch {
+    return { aud: '', scp: '', exp: null };
+  }
+}
+
+function isGraphAudience(aud: string): boolean {
+  return aud.includes('graph.microsoft.com') || aud === '00000003-0000-0000-c000-000000000000';
+}
+
+export function scorePresenceJwt(token: string, contextHint = '', nowMs = Date.now()): number {
+  const meta = decodeJwtMetadata(token);
+  if (meta.exp !== null && meta.exp * 1000 <= nowMs + EXPIRY_SAFETY_BUFFER_MS) {
+    return -1;
+  }
+  if (isGraphAudience(meta.aud)) {
+    return -1;
+  }
+  for (const blocked of NON_PRESENCE_AUDIENCES) {
+    if (meta.aud.includes(blocked.toLowerCase())) {
+      return -1;
+    }
+  }
+
+  const lowerHint = contextHint.toLowerCase();
+  if (meta.aud.includes('presence.teams.')) {
+    return 100;
+  }
+  if (
+    meta.scp.includes('unifiedpresence') ||
+    lowerHint.includes('presence.teams.') ||
+    lowerHint.includes('unifiedpresence')
+  ) {
+    return 90;
+  }
+  if (
+    meta.aud.includes('api.spaces.skype.com') ||
+    meta.aud.includes('teams.microsoft.com') ||
+    meta.aud.includes('teams.cloud.microsoft')
+  ) {
+    return 65;
+  }
+  if (meta.aud.length === 0 && (lowerHint.includes('presence') || lowerHint.includes('loki'))) {
+    return 25;
+  }
+  if (meta.aud.length === 0 && lowerHint.includes('accesstoken')) {
+    return 15;
+  }
+  return -1;
+}
+
+function inspectTextForHints(rawText: string): void {
+  if (rawText.includes('/ups/')) {
+    const upsMatch = UPS_URL_PATTERN.exec(rawText);
+    if (upsMatch?.[0]) {
+      discoveredUpsBaseUrl = upsMatch[0];
+    }
+  }
+  if (rawText.includes('endpointId')) {
+    const epMatch = ENDPOINT_ID_PATTERN.exec(rawText);
+    if (epMatch?.[1]) {
+      discoveredEndpointId = epMatch[1];
+    }
+  }
+}
+
+function buildCapturedAuth(
+  token: string,
+  source: CapturedPresenceAuth['source'],
+): CapturedPresenceAuth {
+  return {
+    token,
+    baseUrl: latestPresenceAuth?.baseUrl ?? discoveredUpsBaseUrl ?? DEFAULT_PRESENCE_BASE_URL,
+    endpointId: latestPresenceAuth?.endpointId ?? discoveredEndpointId ?? null,
+    sessionId: latestPresenceAuth?.sessionId ?? null,
+    clientVersion: latestPresenceAuth?.clientVersion ?? null,
+    source,
+    capturedAt: Date.now(),
+  };
+}
+
+export function extractTokenFromStorageValue(key: string, rawValue: string): string | null {
+  inspectTextForHints(rawValue);
+
+  const lowerKey = key.toLowerCase();
+  const looksLikeAuthEntry =
+    lowerKey.includes('lokiauthtoken') ||
+    lowerKey.includes('presence') ||
+    lowerKey.includes('skype') ||
+    lowerKey.includes('accesstoken') ||
+    lowerKey.includes('auth') ||
+    rawValue.includes('eyJ');
+
+  if (!looksLikeAuthEntry) {
+    return null;
+  }
+
+  const candidates = new Set<string>();
+  const direct = cleanBearerString(rawValue);
+  if (direct?.startsWith('eyJ')) {
+    candidates.add(direct);
+  }
+
+  const matches = rawValue.match(JWT_PATTERN);
+  if (matches) {
+    for (const m of matches) {
+      candidates.add(m);
+    }
+  }
+
+  if (candidates.size === 0) {
+    try {
+      const parsed: unknown = JSON.parse(rawValue);
+      if (parsed && typeof parsed === 'object') {
+        const rec = parsed as Record<string, unknown>;
+        for (const field of [rec.token, rec.accessToken, rec.access_token, rec.secret, rec.value]) {
+          const cleaned = cleanBearerString(field);
+          if (cleaned) {
+            candidates.add(cleaned);
+          }
+        }
+      }
+    } catch {
+      // Non-JSON storage value
+    }
+  }
+
+  let bestToken: string | null = null;
+  let bestScore = -1;
+  const now = Date.now();
+  const hint = `${key} ${rawValue.slice(0, 400)}`;
+
+  for (const candidate of candidates) {
+    const meta = decodeJwtMetadata(candidate);
+    if (
+      isGraphAudience(meta.aud) &&
+      (meta.exp === null || meta.exp * 1000 > now + EXPIRY_SAFETY_BUFFER_MS) &&
+      !latestGraphAuth
+    ) {
+      latestGraphAuth = { token: candidate, capturedAt: now };
+      currentCallbacks.onGraphToken?.(latestGraphAuth);
+    }
+
+    const score = scorePresenceJwt(candidate, hint, now);
+    if (score > bestScore) {
+      bestScore = score;
+      bestToken = candidate;
+    }
+  }
+
+  return bestScore > 0 ? bestToken : null;
+}
+
+export function scanStorageForPresenceToken(
+  storages: readonly (Storage | null | undefined)[],
+): CapturedPresenceAuth | null {
+  let bestToken: string | null = null;
+  let bestScore = -1;
+  const now = Date.now();
+
+  for (const store of storages) {
+    if (!store) {
+      continue;
+    }
+    try {
+      for (let i = 0; i < store.length; i++) {
+        const key = store.key(i);
+        if (!key) {
+          continue;
+        }
+        const val = store.getItem(key);
+        if (!val) {
+          continue;
+        }
+        const candidate = extractTokenFromStorageValue(key, val);
+        if (!candidate) {
+          continue;
+        }
+        const score = scorePresenceJwt(candidate, `${key} ${val.slice(0, 300)}`, now);
+        if (score > bestScore) {
+          bestScore = score;
+          bestToken = candidate;
+        }
+      }
+    } catch {
+      // Storage access can throw in restricted contexts
+    }
+  }
+
+  if (!bestToken || bestScore <= 0) {
+    return null;
+  }
+
+  return buildCapturedAuth(bestToken, 'storage');
+}
+
+function inspectStructuredPayload(
+  value: unknown,
+  source: 'worker' | 'indexeddb',
+  depth = 0,
+): CapturedPresenceAuth | null {
+  if (depth > 5 || value === null || value === undefined) {
+    return null;
+  }
+
+  if (typeof value === 'string') {
+    inspectTextForHints(value);
+    if (!value.includes('eyJ')) {
+      return null;
+    }
+    const matches = value.match(JWT_PATTERN);
+    if (!matches) {
+      return null;
+    }
+    let best: string | null = null;
+    let bestScore = -1;
+    const now = Date.now();
+    for (const m of matches) {
+      const meta = decodeJwtMetadata(m);
+      if (
+        isGraphAudience(meta.aud) &&
+        (meta.exp === null || meta.exp * 1000 > now + EXPIRY_SAFETY_BUFFER_MS) &&
+        !latestGraphAuth
+      ) {
+        latestGraphAuth = { token: m, capturedAt: now };
+        currentCallbacks.onGraphToken?.(latestGraphAuth);
+      }
+      const score = scorePresenceJwt(m, value.slice(0, 300), now);
+      if (score > bestScore) {
+        bestScore = score;
+        best = m;
+      }
+    }
+    return best && bestScore >= 65 ? buildCapturedAuth(best, source) : null;
+  }
+
+  if (typeof value !== 'object') {
+    return null;
+  }
+  if (
+    value instanceof ArrayBuffer ||
+    ArrayBuffer.isView(value) ||
+    (typeof Blob !== 'undefined' && value instanceof Blob)
+  ) {
+    return null;
+  }
+
+  if (Array.isArray(value)) {
+    const limit = Math.min(value.length, 25);
+    for (let i = 0; i < limit; i++) {
+      const found = inspectStructuredPayload(value[i], source, depth + 1);
+      if (found) {
+        return found;
+      }
+    }
+    return null;
+  }
+
+  const record = value as Record<string, unknown>;
+  if (typeof record.endpointId === 'string' && record.endpointId.length >= 16) {
+    discoveredEndpointId = record.endpointId;
+  }
+
+  const keys = Object.keys(record);
+  const limit = Math.min(keys.length, 30);
+  for (let i = 0; i < limit; i++) {
+    const k = keys[i];
+    if (!k) {
+      continue;
+    }
+    const found = inspectStructuredPayload(record[k], source, depth + 1);
+    if (found) {
+      return found;
+    }
+  }
+  return null;
+}
+
+function hasFreshHighConfidenceToken(): boolean {
+  if (!latestPresenceAuth) {
+    return false;
+  }
+  if (Date.now() - latestPresenceAuth.capturedAt > FRESH_TOKEN_TTL_MS) {
+    return false;
+  }
+  const meta = decodeJwtMetadata(latestPresenceAuth.token);
+  if (meta.exp !== null && meta.exp * 1000 <= Date.now() + 60_000) {
+    return false;
+  }
+  return true;
+}
+
+function hookWorkerMessaging(targetWin: Window & typeof globalThis): void {
+  const workerProto = targetWin.Worker?.prototype as
+    | {
+        postMessage?: (this: Worker, message: unknown, optionsOrTransfer?: unknown) => void;
+      }
+    | undefined;
+  const origPostMessage = workerProto?.postMessage;
+  if (!workerProto || typeof origPostMessage !== 'function') {
+    return;
+  }
+
+  workerProto.postMessage = function (
+    this: Worker,
+    message: unknown,
+    optionsOrTransfer?: unknown,
+  ): void {
+    if (!observedWorkers.has(this)) {
+      observedWorkers.add(this);
+      this.addEventListener('message', (event: MessageEvent) => {
+        if (hasFreshHighConfidenceToken()) {
+          return;
+        }
+        const captured = inspectStructuredPayload(event.data, 'worker');
+        if (captured) {
+          latestPresenceAuth = captured;
+          currentCallbacks.onPresenceToken?.(captured);
+        }
+      });
+    }
+
+    if (!hasFreshHighConfidenceToken()) {
+      const captured = inspectStructuredPayload(message, 'worker');
+      if (captured) {
+        latestPresenceAuth = captured;
+        currentCallbacks.onPresenceToken?.(captured);
+      }
+    }
+
+    if (optionsOrTransfer !== undefined) {
+      origPostMessage.call(this, message, optionsOrTransfer);
+      return;
+    }
+    origPostMessage.call(this, message);
+  };
+}
+
+async function scanIndexedDbForToken(targetWin: Window & typeof globalThis): Promise<void> {
+  if (idbScanInFlight || hasFreshHighConfidenceToken()) {
+    return;
+  }
+  const now = Date.now();
+  if (now - lastIdbScanAt < 15_000) {
+    return;
+  }
+  const idb = targetWin.indexedDB;
+  if (!idb || typeof idb.databases !== 'function') {
+    return;
+  }
+
+  idbScanInFlight = true;
+  lastIdbScanAt = now;
+
+  try {
+    const databases = await idb.databases();
+    const candidates = databases
+      .filter((d) => Boolean(d.name))
+      .sort((a, b) => {
+        const aAuth = /auth|msal|token|identity|teams/i.test(a.name ?? '') ? 0 : 1;
+        const bAuth = /auth|msal|token|identity|teams/i.test(b.name ?? '') ? 0 : 1;
+        return aAuth - bAuth;
+      })
+      .slice(0, 6);
+
+    for (const dbInfo of candidates) {
+      if (!dbInfo.name || hasFreshHighConfidenceToken()) {
+        continue;
+      }
+      const found = await readTokensFromSingleDb(idb, dbInfo.name);
+      if (found) {
+        latestPresenceAuth = found;
+        currentCallbacks.onPresenceToken?.(found);
+        return;
+      }
+    }
+  } catch {
+    // IndexedDB enumeration can fail in private browsing contexts
+  } finally {
+    idbScanInFlight = false;
+  }
+}
+
+function readTokensFromSingleDb(
+  idb: IDBFactory,
+  dbName: string,
+): Promise<CapturedPresenceAuth | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: CapturedPresenceAuth | null, db?: IDBDatabase): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      try {
+        db?.close();
+      } catch {
+        // Ignore close errors
+      }
+      resolve(val);
+    };
+
+    try {
+      const req = idb.open(dbName);
+      req.onerror = () => finish(null);
+      req.onupgradeneeded = () => {
+        // Do not create new schemas; abort upgrade immediately
+        req.transaction?.abort();
+        finish(null);
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        const storeNames = Array.from(db.objectStoreNames).slice(0, 8);
+        if (storeNames.length === 0) {
+          finish(null, db);
+          return;
+        }
+
+        let pending = storeNames.length;
+        for (const storeName of storeNames) {
+          try {
+            const tx = db.transaction(storeName, 'readonly');
+            const store = tx.objectStore(storeName);
+            const getAllReq = store.getAll(undefined, 80);
+            getAllReq.onsuccess = () => {
+              const found = inspectStructuredPayload(getAllReq.result, 'indexeddb');
+              if (found) {
+                finish(found, db);
+                return;
+              }
+              pending -= 1;
+              if (pending <= 0) {
+                finish(null, db);
+              }
+            };
+            getAllReq.onerror = () => {
+              pending -= 1;
+              if (pending <= 0) {
+                finish(null, db);
+              }
+            };
+          } catch {
+            pending -= 1;
+            if (pending <= 0) {
+              finish(null, db);
+            }
+          }
+        }
+      };
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+export function tryCaptureTokenFromBrowserStorage(targetWin?: Window): CapturedPresenceAuth | null {
+  if (hasFreshHighConfidenceToken()) {
+    return latestPresenceAuth;
+  }
+  const win = (targetWin ?? getTargetWindow()) as Window & typeof globalThis;
+  const found = scanStorageForPresenceToken([win.sessionStorage, win.localStorage]);
+  if (found) {
+    latestPresenceAuth = found;
+    currentCallbacks.onPresenceToken?.(found);
+    return latestPresenceAuth;
+  }
+
+  void scanIndexedDbForToken(win);
+  return latestPresenceAuth;
+}
+
+export function invalidateCapturedPresenceAuth(): void {
+  latestPresenceAuth = null;
 }
 
 function tryExtractEndpointId(
   input: RequestInfo | URL,
   init: RequestInit | undefined,
 ): string | null {
-  const headerEndpoint = extractHeaderValue(input, init, 'x-ms-endpoint-id');
-  if (headerEndpoint && headerEndpoint.trim().length > 0) {
-    return headerEndpoint.trim();
+  const headerEndpoint = extractHeaderValue(input, init, 'x-ms-endpoint-id')?.trim();
+  if (headerEndpoint) {
+    return headerEndpoint;
   }
   const body = init?.body;
   if (typeof body !== 'string' || !body.includes('endpointId')) {
@@ -189,11 +727,12 @@ function inspectPresencePayloadForCalls(payload: unknown): void {
     return;
   }
   const record = payload as Record<string, unknown>;
+  const userNote = record.userNote as Record<string, unknown> | undefined;
   const activity =
     typeof record.activity === 'string'
       ? record.activity
-      : typeof (record.userNote as Record<string, unknown> | undefined)?.activity === 'string'
-        ? String((record.userNote as Record<string, unknown>).activity)
+      : typeof userNote?.activity === 'string'
+        ? userNote.activity
         : null;
 
   if (activity) {
@@ -203,7 +742,7 @@ function inspectPresencePayloadForCalls(payload: unknown): void {
 
 function hookDisplayMedia(targetWin: Window & typeof globalThis): void {
   const mediaDevices = targetWin.navigator?.mediaDevices;
-  if (!mediaDevices || typeof mediaDevices.getDisplayMedia !== 'function') {
+  if (typeof mediaDevices?.getDisplayMedia !== 'function') {
     return;
   }
 
@@ -272,12 +811,18 @@ export function installInterceptors(callbacks: InterceptorCallbacks = {}): void 
         extractHeaderValue(input, init, 'x-ms-client-version') ??
         latestPresenceAuth?.clientVersion ??
         null;
+      const baseUrl = derivePresenceBaseUrl(url, latestPresenceAuth?.baseUrl);
+      discoveredUpsBaseUrl = baseUrl;
+      if (endpointId) {
+        discoveredEndpointId = endpointId;
+      }
       latestPresenceAuth = {
         token: bearer,
-        baseUrl: derivePresenceBaseUrl(url, latestPresenceAuth?.baseUrl),
+        baseUrl,
         endpointId,
         sessionId,
         clientVersion,
+        source: 'fetch',
         capturedAt: Date.now(),
       };
       currentCallbacks.onPresenceToken?.(latestPresenceAuth);
@@ -325,7 +870,13 @@ export function installInterceptors(callbacks: InterceptorCallbacks = {}): void 
     return response;
   };
 
+  hookWorkerMessaging(targetWin);
   hookDisplayMedia(targetWin);
+
+  tryCaptureTokenFromBrowserStorage(targetWin);
+  targetWin.setTimeout(() => {
+    tryCaptureTokenFromBrowserStorage(targetWin);
+  }, 2500);
 }
 
 export function getNativeFetch(): typeof fetch {

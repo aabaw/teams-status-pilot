@@ -1,21 +1,16 @@
 import type { PresenceStatus } from '../types';
-import type { CapturedPresenceAuth } from './interceptor';
-import { getCapturedPresenceAuth, getNativeFetch } from './interceptor';
+import {
+  type CapturedPresenceAuth,
+  getCapturedPresenceAuth,
+  getNativeFetch,
+  invalidateCapturedPresenceAuth,
+} from './interceptor';
 
 export interface PresenceApiResult {
   ok: boolean;
   httpStatus: number;
   error: string | null;
 }
-
-const AVAILABILITY_TO_ACTIVITY: Record<PresenceStatus, string> = {
-  Available: 'Available',
-  Busy: 'Busy',
-  DoNotDisturb: 'DoNotDisturb',
-  BeRightBack: 'BeRightBack',
-  Away: 'Away',
-  Offline: 'OffWork',
-};
 
 function buildHeaders(auth: CapturedPresenceAuth): Record<string, string> {
   const headers: Record<string, string> = {
@@ -60,15 +55,17 @@ export async function pushForcedAvailability(status: PresenceStatus): Promise<Pr
       headers: buildHeaders(auth),
       body: JSON.stringify({
         availability: status,
-        activity: AVAILABILITY_TO_ACTIVITY[status],
       }),
     });
 
     if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        invalidateCapturedPresenceAuth();
+      }
       return {
         ok: false,
         httpStatus: response.status,
-        error: `Presence endpoint returned HTTP ${response.status}`,
+        error: `Presence endpoint returned HTTP ${response.status} (${auth.source})`,
       };
     }
 

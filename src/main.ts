@@ -1,4 +1,4 @@
-import { installInterceptors } from './api/interceptor';
+import { installInterceptors, tryCaptureTokenFromBrowserStorage } from './api/interceptor';
 import { notifyHttpAuthFailure, startSessionGuard } from './api/sessionGuard';
 import { parseWorkHoursPayload } from './api/workHoursSync';
 import { PilotEngine } from './engine/stateMachine';
@@ -18,7 +18,9 @@ function bootstrap(): void {
     return;
   }
 
-  const engine = new PilotEngine(store);
+  const engine = new PilotEngine(store, {
+    hasPresenceToken: () => tryCaptureTokenFromBrowserStorage() !== null,
+  });
   const widget = new PilotWidget(store, engine);
 
   installInterceptors({

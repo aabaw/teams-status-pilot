@@ -1,5 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { derivePresenceBaseUrl, setCapturedAuthForTests } from '../src/api/interceptor';
+import {
+  derivePresenceBaseUrl,
+  extractTokenFromStorageValue,
+  scanStorageForPresenceToken,
+  scorePresenceJwt,
+  setCapturedAuthForTests,
+} from '../src/api/interceptor';
 import { publishPresenceNote, pushForcedAvailability } from '../src/api/presenceClient';
 import {
   canAttemptAutoRecovery,
@@ -8,6 +14,16 @@ import {
 } from '../src/api/sessionGuard';
 import { normalizeTimeString, parseWorkHoursPayload } from '../src/api/workHoursSync';
 import { resetMemoryStoreForTests } from '../src/storage/gmBridge';
+
+function toBase64Url(text: string): string {
+  return btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function makeTestJwt(payload: Record<string, unknown>): string {
+  const header = toBase64Url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const body = toBase64Url(JSON.stringify(payload));
+  return `${header}.${body}.signature-placeholder-123456`;
+}
 
 describe('workHoursSync', () => {
   it('normalizes Graph mailboxSettings workingHours payloads', () => {
@@ -110,13 +126,12 @@ describe('sessionGuard helpers', () => {
     expect(blocked.allowed).toBe(false);
     expect(blocked.attemptsLastHour).toBe(2);
 
-    // After 1 hour passes, retry budget resets
     const afterHour = canAttemptAutoRecovery(2, base + 3_605_000);
     expect(afterHour.allowed).toBe(true);
   });
 });
 
-describe('presenceClient and /ups/ regional routing', () => {
+describe('presenceClient and multi-source token discovery', () => {
   beforeEach(() => {
     setCapturedAuthForTests({
       presence: null,
@@ -140,7 +155,7 @@ describe('presenceClient and /ups/ regional routing', () => {
     expect(res.httpStatus).toBe(0);
   });
 
-  it('sends PUT forceavailability and publishnote requests to regional /ups/ baseUrl', async () => {
+  it('sends PUT forceavailability matching Teams v2 payload and publishnote requests', async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       calls.push({ url: String(input), init });
@@ -154,6 +169,7 @@ describe('presenceClient and /ups/ regional routing', () => {
         endpointId: 'ep-123',
         sessionId: 'sess-456',
         clientVersion: '1415/26113008715',
+        source: 'fetch',
         capturedAt: 1000,
       },
       fetchImpl: mockFetch,
@@ -162,10 +178,61 @@ describe('presenceClient and /ups/ regional routing', () => {
     const availResult = await pushForcedAvailability('Busy');
     expect(availResult.ok).toBe(true);
     expect(calls[0]?.url).toBe('https://teams.cloud.microsoft/ups/emea/v1/me/forceavailability/');
-    expect(calls[0]?.init?.body).toBe(JSON.stringify({ availability: 'Busy', activity: 'Busy' }));
+    expect(calls[0]?.init?.body).toBe(JSON.stringify({ availability: 'Busy' }));
 
     const noteResult = await publishPresenceNote('Focusing', 1_800_000_000_000);
     expect(noteResult.ok).toBe(true);
     expect(calls[1]?.url).toBe('https://teams.cloud.microsoft/ups/emea/v1/me/publishnote');
+  });
+
+  it('prioritizes valid presence-audience JWTs over Delve/Loki or expired tokens', () => {
+    const futureExp = Math.floor(Date.now() / 1000) + 3600;
+    const pastExp = Math.floor(Date.now() / 1000) - 120;
+
+    const delveJwt = makeTestJwt({ aud: 'https://loki.delve.office.com/', exp: futureExp });
+    const expiredPresenceJwt = makeTestJwt({
+      aud: 'https://presence.teams.microsoft.com',
+      exp: pastExp,
+    });
+    const validPresenceJwt = makeTestJwt({
+      aud: 'https://presence.teams.microsoft.com',
+      exp: futureExp,
+    });
+
+    expect(scorePresenceJwt(delveJwt)).toBe(-1);
+    expect(scorePresenceJwt(expiredPresenceJwt)).toBe(-1);
+    expect(scorePresenceJwt(validPresenceJwt)).toBe(100);
+
+    expect(
+      extractTokenFromStorageValue(
+        'msal-bundle',
+        JSON.stringify({ loki: delveJwt, presence: validPresenceJwt }),
+      ),
+    ).toBe(validPresenceJwt);
+
+    const entries: Array<[string, string]> = [
+      ['LokiAuthToken', JSON.stringify({ token: delveJwt })],
+      [
+        'msal.accesstoken.presence',
+        JSON.stringify({
+          secret: validPresenceJwt,
+          regionUrl: 'https://teams.cloud.microsoft/ups/emea',
+        }),
+      ],
+    ];
+
+    const mockStorage: Storage = {
+      length: entries.length,
+      clear: () => {},
+      getItem: (k: string) => entries.find(([key]) => key === k)?.[1] ?? null,
+      key: (idx: number) => entries[idx]?.[0] ?? null,
+      removeItem: () => {},
+      setItem: () => {},
+    };
+
+    const captured = scanStorageForPresenceToken([mockStorage]);
+    expect(captured?.token).toBe(validPresenceJwt);
+    expect(captured?.source).toBe('storage');
+    expect(captured?.baseUrl).toBe('https://teams.cloud.microsoft/ups/emea');
   });
 });
