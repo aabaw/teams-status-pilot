@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { setCapturedAuthForTests } from '../src/api/interceptor';
+import { derivePresenceBaseUrl, setCapturedAuthForTests } from '../src/api/interceptor';
 import { publishPresenceNote, pushForcedAvailability } from '../src/api/presenceClient';
 import {
   canAttemptAutoRecovery,
@@ -116,7 +116,7 @@ describe('sessionGuard helpers', () => {
   });
 });
 
-describe('presenceClient', () => {
+describe('presenceClient and /ups/ regional routing', () => {
   beforeEach(() => {
     setCapturedAuthForTests({
       presence: null,
@@ -125,32 +125,47 @@ describe('presenceClient', () => {
     });
   });
 
+  it('extracts regional /ups/<region> base URLs from Teams v2 requests', () => {
+    expect(
+      derivePresenceBaseUrl('https://teams.cloud.microsoft/ups/emea/v1/me/forceavailability/'),
+    ).toBe('https://teams.cloud.microsoft/ups/emea');
+    expect(
+      derivePresenceBaseUrl('https://teams.cloud.microsoft/ups/amer/v1/me/reportmyactivity/'),
+    ).toBe('https://teams.cloud.microsoft/ups/amer');
+  });
+
   it('returns an informative error before a Teams token has been captured', async () => {
     const res = await pushForcedAvailability('Available');
     expect(res.ok).toBe(false);
     expect(res.httpStatus).toBe(0);
   });
 
-  it('sends PUT forceavailability and publishnote requests with captured auth', async () => {
-    const mockFetch = vi.fn(
-      async () => new Response('{}', { status: 200 }),
-    ) as unknown as typeof fetch;
+  it('sends PUT forceavailability and publishnote requests to regional /ups/ baseUrl', async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), init });
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+
     setCapturedAuthForTests({
       presence: {
         token: 'mock-presence-bearer-token-1234567890',
-        baseUrl: 'https://presence.teams.microsoft.com',
+        baseUrl: 'https://teams.cloud.microsoft/ups/emea',
         endpointId: 'ep-123',
+        sessionId: 'sess-456',
+        clientVersion: '1415/26113008715',
         capturedAt: 1000,
       },
       fetchImpl: mockFetch,
     });
 
-    const availResult = await pushForcedAvailability('Available');
+    const availResult = await pushForcedAvailability('Busy');
     expect(availResult.ok).toBe(true);
-    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(calls[0]?.url).toBe('https://teams.cloud.microsoft/ups/emea/v1/me/forceavailability/');
+    expect(calls[0]?.init?.body).toBe(JSON.stringify({ availability: 'Busy', activity: 'Busy' }));
 
     const noteResult = await publishPresenceNote('Focusing', 1_800_000_000_000);
     expect(noteResult.ok).toBe(true);
-    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(calls[1]?.url).toBe('https://teams.cloud.microsoft/ups/emea/v1/me/publishnote');
   });
 });

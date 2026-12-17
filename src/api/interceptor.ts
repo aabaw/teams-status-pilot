@@ -2,6 +2,8 @@ export interface CapturedPresenceAuth {
   token: string;
   baseUrl: string;
   endpointId: string | null;
+  sessionId: string | null;
+  clientVersion: string | null;
   capturedAt: number;
 }
 
@@ -20,7 +22,7 @@ export interface InterceptorCallbacks {
   onAuthFailure?: (url: string, status: number) => void;
 }
 
-const DEFAULT_PRESENCE_BASE_URL = 'https://presence.teams.microsoft.com';
+const DEFAULT_PRESENCE_BASE_URL = 'https://teams.cloud.microsoft/ups/emea';
 const CALL_ACTIVITIES = new Set([
   'InACall',
   'InAConferenceCall',
@@ -53,32 +55,44 @@ function extractRequestUrl(input: RequestInfo | URL): string {
   return input.url;
 }
 
-function extractBearerToken(input: RequestInfo | URL, init?: RequestInit): string | null {
-  const fromInit = readAuthHeader(init?.headers);
-  if (fromInit) {
-    return fromInit;
+function readHeaderCaseInsensitive(headers: HeadersInit | undefined, name: string): string | null {
+  if (!headers) {
+    return null;
   }
-  if (typeof Request !== 'undefined' && input instanceof Request) {
-    return readAuthHeader(input.headers);
+  const lowerTarget = name.toLowerCase();
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+    return headers.get(name) ?? headers.get(lowerTarget);
+  }
+  if (Array.isArray(headers)) {
+    const match = headers.find(([key]) => key.toLowerCase() === lowerTarget);
+    return match ? match[1] : null;
+  }
+  const record = headers as Record<string, string>;
+  for (const [key, val] of Object.entries(record)) {
+    if (key.toLowerCase() === lowerTarget) {
+      return val;
+    }
   }
   return null;
 }
 
-function readAuthHeader(headers: HeadersInit | undefined): string | null {
-  if (!headers) {
-    return null;
+function extractHeaderValue(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+  name: string,
+): string | null {
+  const fromInit = readHeaderCaseInsensitive(init?.headers, name);
+  if (fromInit) {
+    return fromInit;
   }
-  let raw: string | null = null;
-  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
-    raw = headers.get('authorization') ?? headers.get('Authorization');
-  } else if (Array.isArray(headers)) {
-    const match = headers.find(([key]) => key.toLowerCase() === 'authorization');
-    raw = match ? match[1] : null;
-  } else {
-    const record = headers as Record<string, string>;
-    raw = record.authorization ?? record.Authorization ?? null;
+  if (typeof Request !== 'undefined' && input instanceof Request) {
+    return readHeaderCaseInsensitive(input.headers, name);
   }
+  return null;
+}
 
+function extractBearerToken(input: RequestInfo | URL, init?: RequestInit): string | null {
+  const raw = extractHeaderValue(input, init, 'authorization');
   if (!raw || !raw.startsWith('Bearer ')) {
     return null;
   }
@@ -88,10 +102,12 @@ function readAuthHeader(headers: HeadersInit | undefined): string | null {
 
 function isPresenceUrl(url: string): boolean {
   return (
+    url.includes('/ups/') ||
     url.includes('presence.teams.microsoft.com') ||
     url.includes('presence.teams.cloud.microsoft') ||
     url.includes('/v1/me/forceavailability') ||
     url.includes('/v1/me/reportmyactivity') ||
+    url.includes('/v1/me/publishnote') ||
     url.includes('/v1/me/endpoints')
   );
 }
@@ -105,19 +121,31 @@ function isWorkHoursUrl(url: string): boolean {
   );
 }
 
-function detectPresenceBaseUrl(url: string): string {
+export function derivePresenceBaseUrl(url: string, fallbackBase?: string | null): string {
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(url, 'https://teams.cloud.microsoft');
+    const upsMatch = /^(https?:\/\/[^/]+\/ups\/[^/]+)/.exec(parsed.toString());
+    if (upsMatch?.[1]) {
+      return upsMatch[1];
+    }
     if (parsed.hostname.includes('presence.teams.')) {
       return parsed.origin;
     }
   } catch {
-    // Keep default origin if relative URL was passed
+    // Keep fallback if URL parsing fails
   }
-  return latestPresenceAuth?.baseUrl ?? DEFAULT_PRESENCE_BASE_URL;
+  return fallbackBase ?? DEFAULT_PRESENCE_BASE_URL;
 }
 
-function tryExtractEndpointId(body: BodyInit | null | undefined): string | null {
+function tryExtractEndpointId(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+): string | null {
+  const headerEndpoint = extractHeaderValue(input, init, 'x-ms-endpoint-id');
+  if (headerEndpoint && headerEndpoint.trim().length > 0) {
+    return headerEndpoint.trim();
+  }
+  const body = init?.body;
   if (typeof body !== 'string' || !body.includes('endpointId')) {
     return null;
   }
@@ -236,11 +264,20 @@ export function installInterceptors(callbacks: InterceptorCallbacks = {}): void 
     const bearer = extractBearerToken(input, init);
 
     if (bearer && isPresenceUrl(url)) {
-      const endpointId = tryExtractEndpointId(init?.body) ?? latestPresenceAuth?.endpointId ?? null;
+      const endpointId =
+        tryExtractEndpointId(input, init) ?? latestPresenceAuth?.endpointId ?? null;
+      const sessionId =
+        extractHeaderValue(input, init, 'x-ms-session-id') ?? latestPresenceAuth?.sessionId ?? null;
+      const clientVersion =
+        extractHeaderValue(input, init, 'x-ms-client-version') ??
+        latestPresenceAuth?.clientVersion ??
+        null;
       latestPresenceAuth = {
         token: bearer,
-        baseUrl: detectPresenceBaseUrl(url),
+        baseUrl: derivePresenceBaseUrl(url, latestPresenceAuth?.baseUrl),
         endpointId,
+        sessionId,
+        clientVersion,
         capturedAt: Date.now(),
       };
       currentCallbacks.onPresenceToken?.(latestPresenceAuth);
