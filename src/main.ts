@@ -1,6 +1,7 @@
 import { installInterceptors } from './api/interceptor';
 import { notifyHttpAuthFailure, startSessionGuard } from './api/sessionGuard';
 import { parseWorkHoursPayload } from './api/workHoursSync';
+import { PilotEngine } from './engine/stateMachine';
 import { getPilotStore } from './storage/store';
 
 const APP_TAG = '[Teams Status Pilot]';
@@ -16,7 +17,19 @@ function bootstrap(): void {
     return;
   }
 
+  const engine = new PilotEngine(store);
+
   installInterceptors({
+    shouldForceActiveReport: () => engine.shouldForceActiveReport(),
+    onPresenceToken: () => {
+      engine.notifyTokenCaptured();
+    },
+    onCallActivityChange: (inCall) => {
+      engine.notifyCallActivity(inCall);
+    },
+    onScreenShareChange: (sharing) => {
+      engine.notifyScreenSharing(sharing);
+    },
     onAuthFailure: (url, status) => {
       notifyHttpAuthFailure(url, status);
     },
@@ -28,8 +41,10 @@ function bootstrap(): void {
     },
   });
 
+  engine.start();
+
   const { mode, fixedStatus } = store.getState();
-  console.info(`${APP_TAG} Initialized on ${host} (mode: ${mode}, fixed: ${fixedStatus})`);
+  console.info(`${APP_TAG} Engine active on ${host} (mode: ${mode}, fixed: ${fixedStatus})`);
 }
 
 bootstrap();

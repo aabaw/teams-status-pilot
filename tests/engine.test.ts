@@ -1,0 +1,226 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { HumanSimulator } from '../src/engine/humanSimulator';
+import { computeDailyLunchWindowMinutes, evaluateSchedule } from '../src/engine/scheduleGuard';
+import { PilotEngine } from '../src/engine/stateMachine';
+import { createDefaultState } from '../src/storage/defaults';
+import { resetMemoryStoreForTests } from '../src/storage/gmBridge';
+import { PilotStore } from '../src/storage/store';
+import type { PresenceStatus, SimulationConfig } from '../src/types';
+
+function createSeededRandom(seed = 42): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state / 0x100000000;
+  };
+}
+
+describe('HumanSimulator', () => {
+  const baseSimConfig: SimulationConfig = {
+    availablePercent: 75,
+    minBreakMinutes: 4,
+    maxBreakMinutes: 10,
+    smartInputYield: true,
+    pauseDuringCalls: true,
+  };
+
+  it('converges near the target availability ratio across a multi-hour run', () => {
+    const sim = new HumanSimulator(createSeededRandom(12345));
+    const start = 1_750_000_000_000;
+    const totalMinutes = 8 * 60;
+    let availableMinutes = 0;
+
+    for (let m = 0; m < totalMinutes; m++) {
+      const snap = sim.evaluate(start + m * 60_000, baseSimConfig);
+      if (snap.status === 'Available') {
+        availableMinutes += 1;
+      }
+    }
+
+    const achievedPercent = (availableMinutes / totalMinutes) * 100;
+    expect(achievedPercent).toBeGreaterThan(67);
+    expect(achievedPercent).toBeLessThan(83);
+  });
+
+  it('snaps back from Away to Available immediately when Smart Input Yield triggers', () => {
+    const sim = new HumanSimulator(() => 0.5);
+    const t0 = 1_750_000_000_000;
+
+    const first = sim.evaluate(t0, baseSimConfig);
+    expect(first.status).toBe('Available');
+
+    // Advance past the first Available block so simulator enters an Away break
+    const awaySnap = sim.evaluate(first.nextTransitionAt + 1_000, baseSimConfig);
+    expect(awaySnap.status).toBe('Away');
+
+    const yielded = sim.notifyUserActivity(first.nextTransitionAt + 30_000, baseSimConfig);
+    expect(yielded).toBe(true);
+
+    const afterInput = sim.evaluate(first.nextTransitionAt + 31_000, baseSimConfig);
+    expect(afterInput.status).toBe('Available');
+  });
+});
+
+describe('scheduleGuard', () => {
+  it('marks work hours active inside configured weekdays and dormant outside', () => {
+    const schedule = createDefaultState().schedule;
+    schedule.source = 'manual';
+
+    // Wednesday 10:15 local time
+    const wedMorning = new Date(2026, 11, 16, 10, 15, 0);
+    const activeEval = evaluateSchedule(schedule, wedMorning);
+    expect(activeEval.active).toBe(true);
+    expect(activeEval.inLunch).toBe(false);
+
+    // Wednesday 21:30 local time
+    const wedNight = new Date(2026, 11, 16, 21, 30, 0);
+    expect(evaluateSchedule(schedule, wedNight).active).toBe(false);
+
+    // Sunday 11:00 local time
+    const sunMorning = new Date(2026, 11, 20, 11, 0, 0);
+    expect(evaluateSchedule(schedule, sunMorning).active).toBe(false);
+  });
+
+  it('applies deterministic per-day lunch jitter and activates configured lunch status', () => {
+    const dayA1 = computeDailyLunchWindowMinutes('2026-12-17', '12:30', '13:30', 10);
+    const dayA2 = computeDailyLunchWindowMinutes('2026-12-17', '12:30', '13:30', 10);
+    expect(dayA1).toEqual(dayA2);
+    expect(dayA1.startMinutes).toBeGreaterThanOrEqual(12 * 60 + 20);
+    expect(dayA1.startMinutes).toBeLessThanOrEqual(12 * 60 + 40);
+
+    const schedule = createDefaultState().schedule;
+    schedule.source = 'manual';
+    schedule.lunch = {
+      enabled: true,
+      startTime: '12:30',
+      endTime: '13:30',
+      jitterMinutes: 0,
+      status: 'BeRightBack',
+    };
+
+    const thuLunch = new Date(2026, 11, 17, 12, 45, 0);
+    const lunchEval = evaluateSchedule(schedule, thuLunch);
+    expect(lunchEval.active).toBe(true);
+    expect(lunchEval.inLunch).toBe(true);
+    expect(lunchEval.lunchStatus).toBe('BeRightBack');
+  });
+});
+
+describe('PilotEngine stateMachine', () => {
+  beforeEach(() => {
+    resetMemoryStoreForTests();
+  });
+
+  it('pushes fixed status, runs timed override, and restores mode on expiry', async () => {
+    let clock = new Date(2026, 11, 17, 10, 0, 0).getTime();
+    const pushed: PresenceStatus[] = [];
+    const notes: Array<{ msg: string; exp: number | null }> = [];
+
+    const store = new PilotStore();
+    const engine = new PilotEngine(store, {
+      now: () => clock,
+      hasPresenceToken: () => true,
+      pushPresence: vi.fn(async (status: PresenceStatus) => {
+        pushed.push(status);
+        return { ok: true, httpStatus: 200, error: null };
+      }),
+      publishNote: vi.fn(async (msg: string, exp: number | null) => {
+        notes.push({ msg, exp });
+        return { ok: true, httpStatus: 200, error: null };
+      }),
+    });
+
+    store.setFixedStatus('Available');
+    await engine.tick(true);
+    expect(pushed).toEqual(['Available']);
+    expect(engine.shouldForceActiveReport()).toBe(true);
+
+    // Start a 15-minute DND override with a custom status note
+    store.startTimedOverride({
+      status: 'DoNotDisturb',
+      durationMinutes: 15,
+      note: 'Deep focus',
+      now: clock,
+    });
+    await engine.tick(true);
+    expect(pushed).toEqual(['Available', 'DoNotDisturb']);
+    expect(notes.length).toBe(1);
+    expect(notes[0]?.msg).toBe('Deep focus');
+    expect(engine.shouldForceActiveReport()).toBe(false);
+
+    // Advance clock past the 15-minute expiry -> note clears and Available restores
+    clock += 16 * 60_000;
+    await engine.tick(false);
+    expect(store.getState().mode).toBe('fixed');
+    expect(notes.length).toBe(2);
+    expect(notes[1]?.msg).toBe('');
+    expect(pushed[pushed.length - 1]).toBe('Available');
+  });
+
+  it('pauses simulation status pushes during active calls and outside work hours', async () => {
+    let clock = new Date(2026, 11, 17, 10, 0, 0).getTime();
+    const pushed: PresenceStatus[] = [];
+
+    const store = new PilotStore();
+    store.updateSchedule({ source: 'manual' });
+    store.setMode('simulation');
+
+    const engine = new PilotEngine(store, {
+      now: () => clock,
+      hasPresenceToken: () => true,
+      pushPresence: vi.fn(async (status: PresenceStatus) => {
+        pushed.push(status);
+        return { ok: true, httpStatus: 200, error: null };
+      }),
+    });
+
+    await engine.tick(true);
+    expect(pushed.length).toBe(1);
+    expect(engine.getTelemetry().effectiveStatus).toBe('Available');
+
+    // Simulate entering a real Teams call
+    engine.notifyCallActivity(true);
+    await engine.tick(true);
+    expect(engine.getTelemetry().effectiveStatus).toBeNull();
+
+    // End call, then jump to 22:00 (outside 09:00-18:00 work hours)
+    engine.notifyCallActivity(false);
+    clock = new Date(2026, 11, 17, 22, 0, 0).getTime();
+    await engine.tick(true);
+    expect(engine.getTelemetry().scheduleDormant).toBe(true);
+    expect(engine.getTelemetry().effectiveStatus).toBeNull();
+  });
+
+  it('coalesces state changes that arrive while a network push is in flight', async () => {
+    const clock = new Date(2026, 11, 17, 10, 0, 0).getTime();
+    const pushed: PresenceStatus[] = [];
+    const gate: { release: (() => void) | null } = { release: null };
+
+    const store = new PilotStore();
+    store.setFixedStatus('Available');
+
+    const engine = new PilotEngine(store, {
+      now: () => clock,
+      hasPresenceToken: () => true,
+      pushPresence: vi.fn(async (status: PresenceStatus) => {
+        if (status === 'Available' && pushed.length === 0) {
+          await new Promise<void>((resolve) => {
+            gate.release = resolve;
+          });
+        }
+        pushed.push(status);
+        return { ok: true, httpStatus: 200, error: null };
+      }),
+    });
+
+    const firstTick = engine.tick(true);
+    store.setFixedStatus('Busy');
+    const secondTick = engine.tick(true);
+
+    gate.release?.();
+    await Promise.all([firstTick, secondTick]);
+
+    expect(pushed).toEqual(['Available', 'Busy']);
+    expect(engine.getTelemetry().effectiveStatus).toBe('Busy');
+  });
+});
