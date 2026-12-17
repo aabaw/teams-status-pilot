@@ -43,8 +43,14 @@ function getWorkerScriptUrlPolicy(): TrustedScriptUrlPolicyLike | null {
     return cachedWorkerPolicy;
   }
 
-  const tt = (globalThis as { trustedTypes?: TrustedTypesFactoryLike }).trustedTypes;
-  if (!tt || typeof tt.createPolicy !== 'function') {
+  const pageRealm =
+    typeof unsafeWindow !== 'undefined'
+      ? (unsafeWindow as unknown as { trustedTypes?: TrustedTypesFactoryLike })
+      : null;
+  const tt =
+    pageRealm?.trustedTypes ??
+    (globalThis as { trustedTypes?: TrustedTypesFactoryLike }).trustedTypes;
+  if (typeof tt?.createPolicy !== 'function') {
     cachedWorkerPolicy = null;
     return null;
   }
@@ -56,7 +62,7 @@ function getWorkerScriptUrlPolicy(): TrustedScriptUrlPolicyLike | null {
       const policy = tt.createPolicy(policyName, {
         createScriptURL: (input: string) => input,
       });
-      if (policy && typeof policy.createScriptURL === 'function') {
+      if (typeof policy?.createScriptURL === 'function') {
         cachedWorkerPolicy = policy;
         return cachedWorkerPolicy;
       }
@@ -75,7 +81,7 @@ export function resetWorkerScriptUrlPolicyForTests(): void {
 
 export function resolveWorkerScriptUrl(rawBlobUrl: string): string | unknown {
   const policy = getWorkerScriptUrlPolicy();
-  if (policy && typeof policy.createScriptURL === 'function') {
+  if (typeof policy?.createScriptURL === 'function') {
     return policy.createScriptURL(rawBlobUrl);
   }
   return null;
@@ -166,41 +172,52 @@ export function installVisibilityKeepAlive(shouldKeepVisible: () => boolean): vo
   }
   visibilityHookInstalled = true;
 
-  try {
-    const proto = Document.prototype;
-    const origHidden = Object.getOwnPropertyDescriptor(proto, 'hidden');
-    const origState = Object.getOwnPropertyDescriptor(proto, 'visibilityState');
+  const docs = new Set<Document>([document]);
+  if (typeof unsafeWindow !== 'undefined' && unsafeWindow.document) {
+    docs.add(unsafeWindow.document);
+  }
 
-    Object.defineProperty(document, 'hidden', {
-      configurable: true,
-      get: () => {
-        if (shouldKeepVisible()) {
-          return false;
-        }
-        return origHidden?.get ? Boolean(origHidden.get.call(document)) : false;
-      },
-    });
+  for (const targetDoc of docs) {
+    try {
+      const proto = Object.getPrototypeOf(targetDoc) as Document;
+      const origHidden =
+        Object.getOwnPropertyDescriptor(proto, 'hidden') ??
+        Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+      const origState =
+        Object.getOwnPropertyDescriptor(proto, 'visibilityState') ??
+        Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
 
-    Object.defineProperty(document, 'visibilityState', {
-      configurable: true,
-      get: () => {
-        if (shouldKeepVisible()) {
-          return 'visible';
-        }
-        return origState?.get ? String(origState.get.call(document)) : 'visible';
-      },
-    });
+      Object.defineProperty(targetDoc, 'hidden', {
+        configurable: true,
+        get: () => {
+          if (shouldKeepVisible()) {
+            return false;
+          }
+          return origHidden?.get ? Boolean(origHidden.get.call(targetDoc)) : false;
+        },
+      });
 
-    document.addEventListener(
-      'visibilitychange',
-      (event) => {
-        if (shouldKeepVisible()) {
-          event.stopImmediatePropagation();
-        }
-      },
-      true,
-    );
-  } catch {
-    // Ignore environments where document visibility descriptors are non-configurable
+      Object.defineProperty(targetDoc, 'visibilityState', {
+        configurable: true,
+        get: () => {
+          if (shouldKeepVisible()) {
+            return 'visible';
+          }
+          return origState?.get ? String(origState.get.call(targetDoc)) : 'visible';
+        },
+      });
+
+      targetDoc.addEventListener(
+        'visibilitychange',
+        (event) => {
+          if (shouldKeepVisible()) {
+            event.stopImmediatePropagation();
+          }
+        },
+        true,
+      );
+    } catch {
+      // Ignore environments where document visibility descriptors are non-configurable
+    }
   }
 }
