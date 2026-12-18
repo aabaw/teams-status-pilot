@@ -1,0 +1,14 @@
+# Changelog
+
+All notable changes to **Teams Status Pilot** are documented in this file.
+
+## [0.1.0](https://github.com/aabaw/teams-status-pilot/releases/tag/v0.1.0) (2026-12-17)
+
+### Features
+
+- **Fixed Presence Mode:** Lock `Available`, `Busy`, `Do not disturb`, `Be right back`, `Appear away`, or `Appear offline` (`OffWork` activity payload) with unthrottled background heartbeats and manual override release (`Reset Status`).
+- **Human Simulation Mode:** Target an hourly availability budget (`10%`-`95%`) over a rolling 60-minute window with randomized break durations, **Smart Input Yield**, and automatic pause during active Teams calls.
+- **Timed Overrides & 1-Click Macros:** Launch quick countdown overrides or saved status macros with optional auto-expiring and chat-pinned Teams status notes.
+- **Working Hours, Lunch & Off-Hours Dormancy:** Run `24/7 Active`, sync working hours from Microsoft Teams / Graph, or define a manual weekday schedule with daily jittered lunch windows and configurable off-hours behavior (`Native Teams`, `Appear offline`, or `Appear away`).
+- **Fluent 2 Shadow-DOM Widget & Auto-Cloak:** Match Teams Light, Dark, and High Contrast themes inside an isolated Shadow DOM with corner-snapping drag, automatic hiding on screen share (`getDisplayMedia`), `Alt+Shift+P` cloak hotkey, and Violentmonkey menu commands.
+- **24h Session Timeout Guard:** Detect expired Teams sessions and remembered Entra account tiles with hourly retry caps, password/MFA skip guards, and redacted diagnostic log export.

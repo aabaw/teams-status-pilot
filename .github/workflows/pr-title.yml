@@ -1,0 +1,37 @@
+name: PR Title
+
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - edited
+      - synchronize
+      - reopened
+
+permissions: {}
+
+jobs:
+  pr-title:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate Conventional Commit PR title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          node -e '
+            const title = (process.env.PR_TITLE || "").trim();
+            const pattern = /^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([a-zA-Z0-9._/-]+\))?!?: \S.*$/;
+            if (!pattern.test(title)) {
+              console.error("Invalid PR title:", title);
+              console.error("");
+              console.error("PR titles must follow Conventional Commits because squash-merges drive automated releases.");
+              console.error("Examples:");
+              console.error("  feat(ui): add compact pill mode");
+              console.error("  fix(api): refresh expired presence token after sleep");
+              console.error("  chore(deps): bump vite from 6.4.6 to 6.4.7");
+              process.exit(1);
+            }
+            console.log("Valid Conventional Commit PR title:", title);
+          '
