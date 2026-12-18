@@ -7,6 +7,7 @@ import {
   formatCountdown,
   matchesShortcut,
   normalizeShortcutString,
+  shouldMinimizeOnOutsidePointerDown,
 } from '../src/ui/formatters';
 import { inferFluentThemeKind, parseRgbLuminance } from '../src/ui/themeObserver';
 
@@ -160,6 +161,65 @@ describe('UI formatters and pill summary', () => {
       offsetX: 20,
       offsetY: 16,
     });
+  });
+
+  it('minimizes open panel on outside pointerdown and ignores inside or synthetic events', () => {
+    const hostEl = { id: 'tsp-shadow-host' };
+    const panelBtn = { id: 'inner-btn' };
+    const teamsChatEl = { id: 'teams-chat-pane' };
+
+    expect(
+      shouldMinimizeOnOutsidePointerDown({
+        event: {
+          isTrusted: true,
+          target: teamsChatEl,
+          composedPath: () => [teamsChatEl],
+        },
+        hostElement: hostEl,
+        minimized: false,
+        hidden: false,
+      }),
+    ).toBe(true);
+
+    // Clicks inside the shadow tree include hostEl in composedPath -> keep open
+    expect(
+      shouldMinimizeOnOutsidePointerDown({
+        event: {
+          isTrusted: true,
+          target: hostEl,
+          composedPath: () => [panelBtn, hostEl],
+        },
+        hostElement: hostEl,
+        minimized: false,
+        hidden: false,
+      }),
+    ).toBe(false);
+
+    // Untrusted synthetic events or already-minimized panels are ignored
+    expect(
+      shouldMinimizeOnOutsidePointerDown({
+        event: {
+          isTrusted: false,
+          target: teamsChatEl,
+          composedPath: () => [teamsChatEl],
+        },
+        hostElement: hostEl,
+        minimized: false,
+        hidden: false,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldMinimizeOnOutsidePointerDown({
+        event: {
+          isTrusted: true,
+          target: teamsChatEl,
+        },
+        hostElement: hostEl,
+        minimized: true,
+        hidden: false,
+      }),
+    ).toBe(false);
   });
 });
 

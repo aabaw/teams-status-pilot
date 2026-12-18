@@ -27,7 +27,7 @@ Fixed statuses | Organic human simulation | Synced working hours | 1-click timed
 2. **Install Teams Status Pilot:** Click the **[Install Userscript - Violentmonkey](https://github.com/aabaw/teams-status-pilot/releases/latest/download/teams-status-pilot.user.js)** button above and click **Confirm installation** (auto-updates are pre-configured).
 3. **Open Teams Web:** Visit [`teams.cloud.microsoft`](https://teams.cloud.microsoft) - a compact **Status Pilot** pill docks in the bottom-right corner using your active Teams Light, Dark, or High Contrast theme.
 
-> **Tip:** Drag the pill to snap it to any corner, or press **`Alt + Shift + P`** anytime to cloak or reveal the widget instantly.
+> **Tip:** Click outside the panel (or press **`Esc`**) to collapse it back to the pill, drag the pill to snap it to any corner, or press **`Alt + Shift + P`** anytime to cloak or reveal the widget.
 
 ---
 

@@ -245,3 +245,49 @@ export function computeSnappedPillPosition(params: {
     offsetY,
   };
 }
+
+export interface OutsidePointerLikeEvent {
+  isTrusted: boolean;
+  target: unknown;
+  composedPath?: () => readonly unknown[];
+}
+
+function matchesHostNode(candidate: unknown, hostElement: unknown, hostId: string): boolean {
+  if (!candidate) {
+    return false;
+  }
+  if (hostElement && candidate === hostElement) {
+    return true;
+  }
+  if (typeof candidate === 'object' && 'id' in candidate) {
+    return (candidate as { id?: unknown }).id === hostId;
+  }
+  return false;
+}
+
+export function shouldMinimizeOnOutsidePointerDown(params: {
+  event: OutsidePointerLikeEvent;
+  hostElement: unknown;
+  hostId?: string;
+  minimized: boolean;
+  hidden: boolean;
+}): boolean {
+  if (params.minimized || params.hidden || !params.hostElement) {
+    return false;
+  }
+  if (!params.event.isTrusted) {
+    return false;
+  }
+  const hostId = params.hostId ?? 'tsp-shadow-host';
+  if (typeof params.event.composedPath === 'function') {
+    for (const entry of params.event.composedPath()) {
+      if (matchesHostNode(entry, params.hostElement, hostId)) {
+        return false;
+      }
+    }
+  }
+  if (matchesHostNode(params.event.target, params.hostElement, hostId)) {
+    return false;
+  }
+  return true;
+}

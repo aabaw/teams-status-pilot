@@ -23,6 +23,7 @@ import {
   formatSyncTimestamp,
   matchesShortcut,
   normalizeShortcutString,
+  shouldMinimizeOnOutsidePointerDown,
 } from './formatters';
 import { createPresenceBadgeSvg, createUiIconSvg } from './icons';
 import { PILOT_STYLES } from './styles';
@@ -60,6 +61,7 @@ export class PilotWidget {
 
   private detachTheme: (() => void) | null = null;
   private detachShortcut: (() => void) | null = null;
+  private detachOutsideDismiss: (() => void) | null = null;
   private unsubStore: (() => void) | null = null;
   private unsubTelemetry: (() => void) | null = null;
   private uiTickId: number | null = null;
@@ -78,6 +80,7 @@ export class PilotWidget {
   mount(): void {
     this.registerExtensionMenus();
     this.installKeyboardShortcut();
+    this.installOutsideDismiss();
 
     const tryAttach = (): void => {
       if (!document.body) {
@@ -116,6 +119,7 @@ export class PilotWidget {
     }
     this.detachTheme?.();
     this.detachShortcut?.();
+    this.detachOutsideDismiss?.();
     this.unsubStore?.();
     this.unsubTelemetry?.();
     this.hostEl?.remove();
@@ -298,7 +302,7 @@ export class PilotWidget {
     closeBtn.title = 'Minimize panel';
     closeBtn.appendChild(createUiIconSvg('close'));
     closeBtn.addEventListener('click', () => {
-      this.store.updateUi({ minimized: true });
+      this.minimizePanel();
     });
 
     actions.append(cloakBtn, closeBtn);
@@ -1501,25 +1505,93 @@ export class PilotWidget {
     this.refreshAll(true);
   }
 
+  private minimizePanel(): void {
+    const current = this.store.getState().ui;
+    if (current.minimized) {
+      return;
+    }
+    this.statusFeedback = null;
+    this.editingMacroId = null;
+    this.store.updateUi({ minimized: true });
+  }
+
   private installKeyboardShortcut(): void {
     this.detachShortcut?.();
     const onKeyDown = (event: KeyboardEvent): void => {
       const activeInShadow = this.shadow?.activeElement as HTMLElement | null | undefined;
       if (activeInShadow?.dataset?.role === 'shortcut-input') {
+        if (event.key === 'Escape') {
+          activeInShadow.blur();
+          event.preventDefault();
+          event.stopPropagation();
+        }
         return;
       }
-      const shortcut = this.store.getState().ui.toggleShortcut;
-      if (!matchesShortcut(event, shortcut)) {
+      const current = this.store.getState().ui;
+      if (
+        event.key === 'Escape' &&
+        !event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey
+      ) {
+        if (!current.minimized && !current.hidden) {
+          if (activeInShadow) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+          this.minimizePanel();
+        }
+        return;
+      }
+      if (!matchesShortcut(event, current.toggleShortcut)) {
         return;
       }
       event.preventDefault();
       event.stopPropagation();
-      const current = this.store.getState().ui;
       this.store.updateUi({ hidden: !current.hidden });
     };
     window.addEventListener('keydown', onKeyDown, true);
     this.detachShortcut = () => {
       window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }
+
+  private installOutsideDismiss(): void {
+    this.detachOutsideDismiss?.();
+    const onPointerDown = (event: PointerEvent): void => {
+      const ui = this.store.getState().ui;
+      const shouldMinimize = shouldMinimizeOnOutsidePointerDown({
+        event,
+        hostElement: this.hostEl,
+        hostId: HOST_ID,
+        minimized: ui.minimized,
+        hidden: ui.hidden,
+      });
+      if (shouldMinimize) {
+        this.minimizePanel();
+      }
+    };
+
+    const onWindowBlur = (): void => {
+      const ui = this.store.getState().ui;
+      if (ui.minimized || ui.hidden) {
+        return;
+      }
+      const activeEl = document.activeElement;
+      if (activeEl instanceof HTMLIFrameElement) {
+        const rect = activeEl.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          this.minimizePanel();
+        }
+      }
+    };
+
+    window.addEventListener('pointerdown', onPointerDown, { passive: true, capture: true });
+    window.addEventListener('blur', onWindowBlur);
+    this.detachOutsideDismiss = () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('blur', onWindowBlur);
     };
   }
 
