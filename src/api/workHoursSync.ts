@@ -86,7 +86,7 @@ export function parseWorkHoursPayload(
       }
     }
 
-    if (matchedDays > 0 || workingHours.daysOfWeek.length === 0) {
+    if (matchedDays > 0) {
       const tzObj = workingHours.timeZone as Record<string, unknown> | string | undefined;
       const timeZone =
         typeof tzObj === 'string' ? tzObj : typeof tzObj?.name === 'string' ? tzObj.name : null;

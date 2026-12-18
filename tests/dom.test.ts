@@ -3,6 +3,7 @@ import { PilotEngine } from '../src/engine/stateMachine';
 import { resetMemoryStoreForTests } from '../src/storage/gmBridge';
 import { PilotStore } from '../src/storage/store';
 import { PilotWidget } from '../src/ui/App';
+import { PILOT_STYLES } from '../src/ui/styles';
 
 interface FakeStyle {
   [key: string]: string | ((name: string, value: string) => void) | (() => void) | undefined;
@@ -289,6 +290,145 @@ describe('PilotWidget Shadow DOM integration', () => {
       });
     }
     expect(store.getState().ui.minimized).toBe(true);
+
+    widget.dispose();
+    engine.stop();
+  });
+
+  it('opens clickable quick menu and dismisses it on outside click', () => {
+    const docListeners: Record<string, Array<(ev: unknown) => void>> = {};
+    const winListeners: Record<string, Array<(ev: unknown) => void>> = {};
+    const doc: FakeDocument = {
+      body: undefined as unknown as FakeElement,
+      documentElement: undefined as unknown as FakeElement,
+      readyState: 'complete',
+      activeElement: null,
+      createElement(tag: string) {
+        return createFakeElement(tag, doc);
+      },
+      createElementNS(_ns: string, tag: string) {
+        return createFakeElement(tag, doc);
+      },
+      getElementById(id: string) {
+        const match = doc.body.children.find((c) => c.id === id);
+        return match ?? null;
+      },
+      querySelector: () => null,
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        docListeners[type] = docListeners[type] ?? [];
+        docListeners[type].push(fn);
+      },
+      removeEventListener(type: string, fn: (ev: unknown) => void) {
+        docListeners[type] = (docListeners[type] ?? []).filter((f) => f !== fn);
+      },
+    };
+    doc.body = createFakeElement('body', doc);
+    doc.body.isConnected = true;
+    doc.documentElement = createFakeElement('html', doc);
+
+    class FakeElementClass {}
+    class FakeIframeClass extends FakeElementClass {}
+
+    const win = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      setInterval: vi.fn(() => 1),
+      clearInterval: vi.fn(),
+      setTimeout: vi.fn(() => 1),
+      clearTimeout: vi.fn(),
+      getComputedStyle: () => ({ getPropertyValue: () => '' }),
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        winListeners[type] = winListeners[type] ?? [];
+        winListeners[type].push(fn);
+      },
+      removeEventListener(type: string, fn: (ev: unknown) => void) {
+        winListeners[type] = (winListeners[type] ?? []).filter((f) => f !== fn);
+      },
+    };
+
+    class FakeMutationObserver {
+      observe(): void {}
+      disconnect(): void {}
+      takeRecords(): unknown[] {
+        return [];
+      }
+    }
+
+    globalObj.Element = FakeElementClass;
+    globalObj.HTMLIFrameElement = FakeIframeClass;
+    globalObj.MutationObserver = FakeMutationObserver;
+    globalObj.document = doc;
+    globalObj.window = win;
+
+    // Styles must re-enable pointer-events on the floating quick menu inside Shadow DOM
+    const menuCssBlock = PILOT_STYLES.slice(PILOT_STYLES.indexOf('.tsp-quick-menu {'));
+    expect(menuCssBlock.slice(0, menuCssBlock.indexOf('}'))).toContain('pointer-events: auto;');
+
+    const store = new PilotStore();
+    store.updateUi({ minimized: true });
+    const engine = new PilotEngine(store, {
+      hasPresenceToken: () => true,
+      pushPresence: vi.fn(async () => ({ ok: true, httpStatus: 200, error: null })),
+      resetPresence: vi.fn(async () => ({ ok: true, httpStatus: 200, error: null })),
+    });
+    const widget = new PilotWidget(store, engine);
+    widget.mount();
+
+    const host = doc.getElementById('tsp-shadow-host') as FakeElement & {
+      shadowRoot: FakeElement;
+    };
+    const pill = collectByClass(host.shadowRoot, 'tsp-pill')[0];
+    const quickMenu = collectByClass(host.shadowRoot, 'tsp-quick-menu')[0];
+    expect(pill).toBeDefined();
+    expect(quickMenu).toBeDefined();
+
+    // Right-click opens menu
+    pill?.dispatchEvent({
+      type: 'contextmenu',
+      clientX: 1120,
+      clientY: 710,
+      preventDefault: () => {},
+      stopPropagation: () => {},
+    });
+    expect(quickMenu?.hidden).toBe(false);
+
+    // Clicking a menu item does not get swallowed by outside-dismiss and activates Fixed Available
+    const items = collectByClass(quickMenu as FakeElement, 'tsp-menu-item');
+    const fixedAvailBtn = items.find((btn) =>
+      btn.children.some((c) => c.children.some((g) => g.textContent === 'Fixed Available')),
+    );
+    expect(fixedAvailBtn).toBeDefined();
+    for (const fn of [...(winListeners.pointerdown ?? [])]) {
+      fn({
+        isTrusted: true,
+        target: fixedAvailBtn,
+        composedPath: () => [fixedAvailBtn, quickMenu, host],
+      });
+    }
+    expect(quickMenu?.hidden).toBe(false);
+    fixedAvailBtn?.dispatchEvent({ type: 'click' });
+    expect(quickMenu?.hidden).toBe(true);
+    expect(store.getState().mode).toBe('fixed');
+    expect(store.getState().fixedStatus).toBe('Available');
+
+    // Re-open menu while panel stays minimized, then click outside in Teams -> hides menu
+    pill?.dispatchEvent({
+      type: 'contextmenu',
+      clientX: 1120,
+      clientY: 710,
+      preventDefault: () => {},
+      stopPropagation: () => {},
+    });
+    expect(quickMenu?.hidden).toBe(false);
+    const outsideNode = createFakeElement('div', doc);
+    for (const fn of [...(winListeners.pointerdown ?? [])]) {
+      fn({
+        isTrusted: true,
+        target: outsideNode,
+        composedPath: () => [outsideNode, doc.body],
+      });
+    }
+    expect(quickMenu?.hidden).toBe(true);
 
     widget.dispose();
     engine.stop();

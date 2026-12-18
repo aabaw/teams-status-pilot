@@ -31,6 +31,9 @@ function bootstrap(): void {
     onCallActivityChange: (inCall) => {
       engine.notifyCallActivity(inCall);
     },
+    onOwnPresenceObserved: (availability) => {
+      engine.notifyObservedOwnPresence(availability);
+    },
     onScreenShareChange: (sharing) => {
       engine.notifyScreenSharing(sharing);
     },

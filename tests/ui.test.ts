@@ -133,6 +133,21 @@ describe('UI formatters and pill summary', () => {
         'Alt+Shift+P',
       ),
     ).toBe(false);
+
+    // Shifted numeric shortcuts fall back to KeyboardEvent.code (e.g. Alt+Shift+1 -> '!' / Digit1)
+    expect(
+      matchesShortcut(
+        {
+          altKey: true,
+          shiftKey: true,
+          ctrlKey: false,
+          metaKey: false,
+          key: '!',
+          code: 'Digit1',
+        },
+        'Alt+Shift+1',
+      ),
+    ).toBe(true);
   });
 
   it('snaps dragged pill coordinates to the nearest viewport corner with clamped offsets', () => {
@@ -229,6 +244,7 @@ describe('Fluent theme observer helpers', () => {
   it('computes luminance from RGB and hex colors and infers dark, light, and high-contrast', () => {
     expect(parseRgbLuminance('#ffffff')).toBeCloseTo(1, 2);
     expect(parseRgbLuminance('rgb(31, 31, 31)')).toBeLessThan(0.2);
+    expect(parseRgbLuminance('rgba(0, 0, 0, 0)')).toBeNull();
 
     expect(
       inferFluentThemeKind({

@@ -120,7 +120,7 @@ export function createDefaultState(): PilotState {
         offsetX: 20,
         offsetY: 20,
       },
-      heartbeatSeconds: 45,
+      heartbeatSeconds: 180,
       pinNotesWhenMessaged: true,
     },
   };

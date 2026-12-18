@@ -40,7 +40,7 @@ Fixed statuses | Organic human simulation | Calendar & working hours | 1-click t
 ### 1. Status & Human Simulation (`Status` Tab)
 
 - **Master `Pilot Active` Switch + `Native` Daytime Mode:** Toggle the entire plugin on/off with one click, or run in **`Native`** daytime mode so Teams manages your normal workday activity while your **Lunch** and **Outside Working Hours** rules still run automatically.
-- **Fixed Presence Lock & 5-Minute Idle Protection:** Hold `Available`, `Busy`, `Do not disturb`, `Be right back`, `Appear away`, or `Appear offline` (`OffWork`) using CSP-clean background heartbeats, Web Locks, visibility overrides, and periodic page activity pulses, or click **Reset Status** to hand control back to Teams immediately.
+- **Fixed Presence Lock & 5-Minute Idle Protection:** Hold `Available`, `Busy`, `Do not disturb`, `Be right back`, `Appear away`, or `Appear offline` (`OffWork`) using drift-aware presence sync (re-pushing only on transitions, wake/reconnect, observed external drift, or a slow hidden-tab fallback for `Available`), Web Locks, visibility overrides, and periodic page activity pulses, or click **Reset Status** to hand control back to Teams immediately.
 - **Organic Human Simulation + Live 60-Minute Meter:** Set an hourly availability budget (`10%`-`95%`) and break range. A 60-segment rolling meter tracks your live `Available` vs `Away` ratio in real time.
   - **Smart Input Yield:** Typing or clicking inside Teams during a simulated `Away` break snaps you right back to `Available` (while clicks inside the Status Pilot widget itself are ignored).
   - **Call Awareness:** Automatically pauses simulated `Away` dips while you are in an active Teams call or meeting.

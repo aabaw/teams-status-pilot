@@ -227,7 +227,7 @@ export function installIdleDetectorKeepAlive(
         }
         let wrapped = listenerMap.get(listener);
         if (!wrapped) {
-          wrapped = (ev: Event): void => {
+          wrapped = function (this: IdleDetectorLike, ev: Event): void {
             if (shouldKeepActive()) {
               return;
             }
@@ -285,6 +285,22 @@ export function syncWebLockKeepAlive(shouldHoldLock: boolean): void {
 }
 
 let visibilityHookInstalled = false;
+let rawHiddenGetter: (() => boolean) | null = null;
+let rawHiddenDoc: Document | null = null;
+
+export function isActuallyDocumentHidden(): boolean {
+  if (rawHiddenGetter && rawHiddenDoc) {
+    try {
+      return Boolean(rawHiddenGetter.call(rawHiddenDoc));
+    } catch {
+      return false;
+    }
+  }
+  if (typeof document !== 'undefined') {
+    return Boolean(document.hidden);
+  }
+  return false;
+}
 
 export function installVisibilityKeepAlive(shouldKeepVisible: () => boolean): void {
   if (visibilityHookInstalled) {
@@ -318,6 +334,11 @@ export function installVisibilityKeepAlive(shouldKeepVisible: () => boolean): vo
         Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
       const origHasFocus =
         typeof targetDoc.hasFocus === 'function' ? targetDoc.hasFocus.bind(targetDoc) : null;
+
+      if (!rawHiddenGetter && origHidden?.get) {
+        rawHiddenGetter = origHidden.get as () => boolean;
+        rawHiddenDoc = targetDoc;
+      }
 
       Object.defineProperty(targetDoc, 'hidden', {
         configurable: true,

@@ -1,3 +1,5 @@
+import { PRESENCE_STATUSES, type PresenceStatus } from '../types';
+
 export interface CapturedPresenceAuth {
   token: string;
   baseUrl: string;
@@ -20,6 +22,7 @@ export interface InterceptorCallbacks {
   onWorkHoursPayload?: (url: string, payload: unknown) => void;
   onCalendarEvents?: (url: string, payload: unknown) => void;
   onCallActivityChange?: (inCall: boolean) => void;
+  onOwnPresenceObserved?: (availability: PresenceStatus, url: string) => void;
   onScreenShareChange?: (sharing: boolean) => void;
   onAuthFailure?: (url: string, status: number) => void;
 }
@@ -84,6 +87,7 @@ let discoveredEndpointId: string | null = null;
 let activeShareStreams = 0;
 let idbScanInFlight = false;
 let lastIdbScanAt = 0;
+let lastWorkerHintScanAt = 0;
 let currentCallbacks: InterceptorCallbacks = {};
 const observedWorkers = new WeakSet<object>();
 
@@ -234,6 +238,14 @@ function isGraphAudience(aud: string): boolean {
   return aud.includes('graph.microsoft.com') || aud === '00000003-0000-0000-c000-000000000000';
 }
 
+function isGraphTokenUsable(auth: CapturedGraphAuth | null, nowMs = Date.now()): boolean {
+  if (!auth) {
+    return false;
+  }
+  const meta = decodeJwtMetadata(auth.token);
+  return meta.exp === null || meta.exp * 1000 > nowMs + EXPIRY_SAFETY_BUFFER_MS;
+}
+
 export function scorePresenceJwt(token: string, contextHint = '', nowMs = Date.now()): number {
   const meta = decodeJwtMetadata(token);
   if (meta.exp !== null && meta.exp * 1000 <= nowMs + EXPIRY_SAFETY_BUFFER_MS) {
@@ -367,7 +379,7 @@ export function extractTokenFromStorageValue(key: string, rawValue: string): str
     if (
       isGraphAudience(meta.aud) &&
       (meta.exp === null || meta.exp * 1000 > now + EXPIRY_SAFETY_BUFFER_MS) &&
-      !latestGraphAuth
+      !isGraphTokenUsable(latestGraphAuth, now)
     ) {
       latestGraphAuth = { token: candidate, capturedAt: now };
       currentCallbacks.onGraphToken?.(latestGraphAuth);
@@ -452,7 +464,7 @@ function inspectStructuredPayload(
       if (
         isGraphAudience(meta.aud) &&
         (meta.exp === null || meta.exp * 1000 > now + EXPIRY_SAFETY_BUFFER_MS) &&
-        !latestGraphAuth
+        !isGraphTokenUsable(latestGraphAuth, now)
       ) {
         latestGraphAuth = { token: m, capturedAt: now };
         currentCallbacks.onGraphToken?.(latestGraphAuth);
@@ -559,8 +571,16 @@ function hookWorkerMessaging(targetWin: Window & typeof globalThis): void {
       observedWorkers.add(this);
       this.addEventListener('message', (event: MessageEvent) => {
         const needsHints = discoveredEndpointId === null || discoveredUpsBaseUrl === null;
-        if (hasFreshHighConfidenceToken() && !needsHints) {
+        const hasFresh = hasFreshHighConfidenceToken();
+        if (hasFresh && !needsHints) {
           return;
+        }
+        if (hasFresh) {
+          const now = Date.now();
+          if (now - lastWorkerHintScanAt < 5_000) {
+            return;
+          }
+          lastWorkerHintScanAt = now;
         }
         const captured = inspectStructuredPayload(event.data, 'worker');
         if (captured && !hasFreshHighConfidenceToken()) {
@@ -571,7 +591,13 @@ function hookWorkerMessaging(targetWin: Window & typeof globalThis): void {
     }
 
     const needsOutHints = discoveredEndpointId === null || discoveredUpsBaseUrl === null;
-    if (!hasFreshHighConfidenceToken() || needsOutHints) {
+    const hasFreshOut = hasFreshHighConfidenceToken();
+    const canScanOut =
+      !hasFreshOut || (needsOutHints && Date.now() - lastWorkerHintScanAt >= 5_000);
+    if (canScanOut) {
+      if (hasFreshOut) {
+        lastWorkerHintScanAt = Date.now();
+      }
       const captured = inspectStructuredPayload(message, 'worker');
       if (captured && !hasFreshHighConfidenceToken()) {
         latestPresenceAuth = captured;
@@ -791,31 +817,70 @@ function tryExtractEndpointId(
   }
 }
 
-function rewriteIdleActivityInit(url: string, init?: RequestInit): RequestInit | undefined {
-  if (!init || typeof init.body !== 'string') {
-    return init;
-  }
-  if (!url.includes('/v1/me/reportmyactivity')) {
-    return init;
-  }
-  if (!currentCallbacks.shouldForceActiveReport?.()) {
-    return init;
-  }
+function rewriteIdleActivityBody(rawBody: string): string | null {
   try {
-    const parsed = JSON.parse(init.body) as Record<string, unknown>;
+    const parsed = JSON.parse(rawBody) as Record<string, unknown>;
     if (parsed.isActive === false) {
-      return {
-        ...init,
-        body: JSON.stringify({
-          ...parsed,
-          isActive: true,
-        }),
-      };
+      return JSON.stringify({
+        ...parsed,
+        isActive: true,
+      });
     }
   } catch {
-    return init;
+    return null;
   }
-  return init;
+  return null;
+}
+
+async function rewriteIdleActivityRequest(
+  url: string,
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): Promise<{ input: RequestInfo | URL; init: RequestInit | undefined }> {
+  if (!url.includes('/v1/me/reportmyactivity') || !currentCallbacks.shouldForceActiveReport?.()) {
+    return { input, init };
+  }
+  if (init && typeof init.body === 'string') {
+    const rewritten = rewriteIdleActivityBody(init.body);
+    if (rewritten !== null) {
+      return { input, init: { ...init, body: rewritten } };
+    }
+    return { input, init };
+  }
+  if (typeof Request !== 'undefined' && input instanceof Request && init?.body === undefined) {
+    try {
+      const rawText = await input.clone().text();
+      const rewritten = rewriteIdleActivityBody(rawText);
+      if (rewritten !== null) {
+        return { input: new Request(input, { body: rewritten }), init };
+      }
+    } catch {
+      return { input, init };
+    }
+  }
+  return { input, init };
+}
+
+function isOwnPresenceEndpoint(url: string): boolean {
+  return url.includes('/v1/me/presence') || url.includes('/v1/me/forceavailability');
+}
+
+function inspectOwnPresencePayload(url: string, payload: unknown): void {
+  if (
+    !isOwnPresenceEndpoint(url) ||
+    !payload ||
+    typeof payload !== 'object' ||
+    Array.isArray(payload)
+  ) {
+    return;
+  }
+  const availability = (payload as Record<string, unknown>).availability;
+  if (
+    typeof availability === 'string' &&
+    PRESENCE_STATUSES.includes(availability as PresenceStatus)
+  ) {
+    currentCallbacks.onOwnPresenceObserved?.(availability as PresenceStatus, url);
+  }
 }
 
 function inspectPresencePayloadForCalls(payload: unknown): void {
@@ -933,9 +998,9 @@ export function installInterceptors(callbacks: InterceptorCallbacks = {}): void 
       currentCallbacks.onGraphToken?.(latestGraphAuth);
     }
 
-    const effectiveInit = rewriteIdleActivityInit(url, init);
+    const effective = await rewriteIdleActivityRequest(url, input, init);
     const fetchFn = nativeFetchRef ?? fetch;
-    const response = await fetchFn(input, effectiveInit);
+    const response = await fetchFn(effective.input, effective.init);
 
     if (
       response.status === 401 &&
@@ -964,12 +1029,17 @@ export function installInterceptors(callbacks: InterceptorCallbacks = {}): void 
         .catch(() => {
           // Ignore non-JSON bodies
         });
-    } else if (response.ok && isPresenceUrl(url) && url.includes('/v1/presence')) {
+    } else if (
+      response.ok &&
+      isPresenceUrl(url) &&
+      (url.includes('/v1/presence') || isOwnPresenceEndpoint(url))
+    ) {
       response
         .clone()
         .json()
         .then((data: unknown) => {
           inspectPresencePayloadForCalls(data);
+          inspectOwnPresencePayload(url, data);
         })
         .catch(() => {
           // Ignore non-JSON bodies
@@ -1003,7 +1073,14 @@ export function getCapturedPresenceAuth(): CapturedPresenceAuth | null {
   return latestPresenceAuth;
 }
 
+export function invalidateCapturedGraphAuth(): void {
+  latestGraphAuth = null;
+}
+
 export function getCapturedGraphAuth(): CapturedGraphAuth | null {
+  if (latestGraphAuth && !isGraphTokenUsable(latestGraphAuth)) {
+    latestGraphAuth = null;
+  }
   return latestGraphAuth;
 }
 

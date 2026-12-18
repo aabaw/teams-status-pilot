@@ -470,6 +470,7 @@ export const PILOT_STYLES = `
 }
 
 .tsp-quick-menu {
+  pointer-events: auto;
   position: fixed;
   min-width: 204px;
   padding: 5px;
@@ -506,6 +507,14 @@ export const PILOT_STYLES = `
 
 .tsp-menu-item:hover {
   background: var(--tsp-bg-hover, #f0f0f0);
+}
+
+.tsp-menu-item:focus-visible,
+.tsp-tab:focus-visible,
+.tsp-seg-btn:focus-visible,
+.tsp-status-btn:focus-visible {
+  outline: 2px solid var(--tsp-brand, #5b5fc7);
+  outline-offset: -1px;
 }
 
 .tsp-menu-sep {

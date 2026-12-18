@@ -106,6 +106,7 @@ export function findTeamsTimeoutAction(root: ParentNode): {
 
 function handleTeamsSessionWatch(getConfig: () => SessionGuardConfig): () => void {
   let cooldownUntil = 0;
+  let clickTimerId: number | null = null;
 
   const inspectDom = (): void => {
     const now = Date.now();
@@ -154,8 +155,13 @@ function handleTeamsSessionWatch(getConfig: () => SessionGuardConfig): () => voi
     }
 
     recordRecoveryAttempt(now);
-    window.setTimeout(() => {
-      if (config.captureDiagnostics) {
+    clickTimerId = window.setTimeout(() => {
+      clickTimerId = null;
+      const latestConfig = getConfig();
+      if (!latestConfig.autoRecoverSession || !found.button.isConnected || found.button.disabled) {
+        return;
+      }
+      if (latestConfig.captureDiagnostics) {
         recordSessionDiagnostic({
           timestamp: Date.now(),
           host,
@@ -183,7 +189,9 @@ function handleTeamsSessionWatch(getConfig: () => SessionGuardConfig): () => voi
     });
   };
 
+  let domReadyAttached = false;
   if (document.readyState === 'loading') {
+    domReadyAttached = true;
     document.addEventListener('DOMContentLoaded', attachObserver, { once: true });
   } else {
     attachObserver();
@@ -191,6 +199,13 @@ function handleTeamsSessionWatch(getConfig: () => SessionGuardConfig): () => voi
 
   return () => {
     window.clearInterval(intervalId);
+    if (clickTimerId !== null) {
+      window.clearTimeout(clickTimerId);
+      clickTimerId = null;
+    }
+    if (domReadyAttached) {
+      document.removeEventListener('DOMContentLoaded', attachObserver);
+    }
     observer?.disconnect();
   };
 }
@@ -205,6 +220,7 @@ function handleEntraLoginAccountPicker(getConfig: () => SessionGuardConfig): () 
   }
 
   let handled = false;
+  let clickTimerId: number | null = null;
 
   const tryPickAccount = (): void => {
     if (handled) {
@@ -219,10 +235,17 @@ function handleEntraLoginAccountPicker(getConfig: () => SessionGuardConfig): () 
     const visiblePassword = document.querySelector<HTMLInputElement>(
       'input[type="password"]:not([aria-hidden="true"])',
     );
-    if (visiblePassword && visiblePassword.offsetParent !== null) {
-      return;
+    if (visiblePassword && visiblePassword.getClientRects().length > 0) {
+      const style = window.getComputedStyle(visiblePassword);
+      if (style.display !== 'none' && style.visibility !== 'hidden') {
+        return;
+      }
     }
-    if (document.querySelector('#idDiv_SAOTCAS_Description, #idTxtBx_SAOTCC_OTC')) {
+    if (
+      document.querySelector(
+        '#idDiv_SAOTCAS_Description, #idTxtBx_SAOTCC_OTC, #idDiv_SAOTCS_Proofs, input[name="otc"]',
+      )
+    ) {
       return;
     }
 
@@ -273,14 +296,22 @@ function handleEntraLoginAccountPicker(getConfig: () => SessionGuardConfig): () 
       });
     }
 
-    window.setTimeout(() => {
-      targetTile?.click();
+    clickTimerId = window.setTimeout(() => {
+      clickTimerId = null;
+      if (!getConfig().autoRecoverSession || !targetTile?.isConnected) {
+        return;
+      }
+      targetTile.click();
     }, 900);
   };
 
   const timer = window.setInterval(tryPickAccount, 1500);
   return () => {
     window.clearInterval(timer);
+    if (clickTimerId !== null) {
+      window.clearTimeout(clickTimerId);
+      clickTimerId = null;
+    }
   };
 }
 

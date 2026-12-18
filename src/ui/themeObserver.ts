@@ -66,8 +66,12 @@ const HIGH_CONTRAST_PALETTE: ThemePalette = {
 
 export function parseRgbLuminance(cssColor: string): number | null {
   const trimmed = cssColor.trim();
-  const rgbMatch = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/i.exec(trimmed);
+  const rgbMatch =
+    /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([\d.]+))?\s*\)$/i.exec(trimmed);
   if (rgbMatch) {
+    if (rgbMatch[4] !== undefined && Number(rgbMatch[4]) === 0) {
+      return null;
+    }
     const r = Number(rgbMatch[1]);
     const g = Number(rgbMatch[2]);
     const b = Number(rgbMatch[3]);

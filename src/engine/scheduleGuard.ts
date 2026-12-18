@@ -59,7 +59,7 @@ export function computeDailyLunchWindowMinutes(
   return { startMinutes, endMinutes };
 }
 
-function formatLocalDateKey(date: Date): string {
+export function formatLocalDateKey(date: Date): string {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, '0');
   const day = String(date.getDate()).padStart(2, '0');
@@ -112,6 +112,8 @@ export function evaluateSchedule(
   const currentMinutes = nowDate.getHours() * 60 + nowDate.getMinutes();
 
   let withinWork = isWithinDaySchedule(currentMinutes, todaySchedule);
+  let activeEndMinutes = parseTimeToMinutes(todaySchedule.endTime, 18 * 60);
+  let hasActiveEnd = todaySchedule.enabled;
 
   // Also check if an overnight shift started yesterday and extends into this morning
   if (!withinWork) {
@@ -122,6 +124,8 @@ export function evaluateSchedule(
       const yEnd = parseTimeToMinutes(yesterday.endTime, 18 * 60);
       if (yStart > yEnd && currentMinutes < yEnd) {
         withinWork = true;
+        activeEndMinutes = yEnd;
+        hasActiveEnd = true;
       }
     }
   }
@@ -154,11 +158,10 @@ export function evaluateSchedule(
     }
   }
 
-  const endMinutes = parseTimeToMinutes(todaySchedule.endTime, 18 * 60);
   return {
     active: true,
     inLunch: false,
     lunchStatus: null,
-    windowEndsAt: todaySchedule.enabled ? timestampForTodayMinute(nowDate, endMinutes) : null,
+    windowEndsAt: hasActiveEnd ? timestampForTodayMinute(nowDate, activeEndMinutes) : null,
   };
 }

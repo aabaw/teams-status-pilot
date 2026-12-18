@@ -81,16 +81,20 @@ export class PilotWidget {
   private detachTheme: (() => void) | null = null;
   private detachShortcut: (() => void) | null = null;
   private detachOutsideDismiss: (() => void) | null = null;
+  private detachDomReady: (() => void) | null = null;
   private unsubStore: (() => void) | null = null;
   private unsubTelemetry: (() => void) | null = null;
   private uiTickId: number | null = null;
   private lastStructureSignature = '';
+  private lastMeterUpdateAt = 0;
   private quickOverrideStatus: PresenceStatus = 'Busy';
   private quickCustomMinutes = 30;
   private quickOverrideNote = '';
   private editingMacroId: string | null = null;
   private statusFeedback: string | null = null;
   private activityLogExpanded = false;
+  private meterValEl: HTMLSpanElement | null = null;
+  private meterBarEl: HTMLDivElement | null = null;
   private backupInputEl: HTMLInputElement | null = null;
 
   constructor(store: PilotStore, engine: PilotEngine) {
@@ -118,6 +122,9 @@ export class PilotWidget {
       tryAttach();
     } else {
       document.addEventListener('DOMContentLoaded', tryAttach, { once: true });
+      this.detachDomReady = () => {
+        document.removeEventListener('DOMContentLoaded', tryAttach);
+      };
     }
 
     this.unsubStore = this.store.subscribe(() => {
@@ -138,12 +145,37 @@ export class PilotWidget {
       window.clearInterval(this.uiTickId);
       this.uiTickId = null;
     }
+    this.detachDomReady?.();
+    this.detachDomReady = null;
     this.detachTheme?.();
+    this.detachTheme = null;
     this.detachShortcut?.();
+    this.detachShortcut = null;
     this.detachOutsideDismiss?.();
+    this.detachOutsideDismiss = null;
     this.unsubStore?.();
+    this.unsubStore = null;
     this.unsubTelemetry?.();
+    this.unsubTelemetry = null;
     this.hostEl?.remove();
+    this.hostEl = null;
+    this.shadow = null;
+    this.anchorEl = null;
+    this.pillBtn = null;
+    this.pillIconSlot = null;
+    this.pillPrimaryEl = null;
+    this.pillSecondaryEl = null;
+    this.pillTokenDot = null;
+    this.quickMenuEl = null;
+    this.panelEl = null;
+    this.headerIconSlot = null;
+    this.headerBadgeEl = null;
+    this.bannerEl = null;
+    this.bodyEl = null;
+    this.meterValEl = null;
+    this.meterBarEl = null;
+    this.backupInputEl = null;
+    this.tabButtons.clear();
   }
 
   private buildShadowTree(): void {
@@ -315,13 +347,17 @@ export class PilotWidget {
       this.store.updateUi({ minimized: false });
     });
 
-    const menuW = 216;
-    const menuH = 260;
-    const left = Math.min(window.innerWidth - menuW - 8, Math.max(8, clientX - menuW + 12));
-    const top = Math.min(window.innerHeight - menuH - 8, Math.max(8, clientY - 12));
+    menu.hidden = false;
+    const measured =
+      typeof menu.getBoundingClientRect === 'function' ? menu.getBoundingClientRect() : null;
+    const menuW = measured && measured.width > 0 ? measured.width : 216;
+    const menuH = measured && measured.height > 0 ? measured.height : 260;
+    const preferredLeft = clientX + menuW + 8 > window.innerWidth ? clientX - menuW + 12 : clientX;
+    const preferredTop = clientY + menuH + 8 > window.innerHeight ? clientY - menuH - 4 : clientY;
+    const left = Math.min(window.innerWidth - menuW - 8, Math.max(8, preferredLeft));
+    const top = Math.min(window.innerHeight - menuH - 8, Math.max(8, preferredTop));
     menu.style.left = `${left}px`;
     menu.style.top = `${top}px`;
-    menu.hidden = false;
   }
 
   private runMacro(macro: StatusMacro): void {
@@ -613,6 +649,9 @@ export class PilotWidget {
 
     const shouldCloak =
       state.ui.hidden || (state.ui.autoHideOnScreenShare && telemetry.screenSharing);
+    if (shouldCloak) {
+      this.hideQuickMenu();
+    }
     if (this.hostEl.classList?.toggle) {
       this.hostEl.classList.toggle('tsp-cloaked', shouldCloak);
     } else {
@@ -647,6 +686,44 @@ export class PilotWidget {
     }
 
     this.updateLiveBanner(state, telemetry, now);
+    this.updateSimulationMeter(state, now);
+  }
+
+  private updateSimulationMeter(state: PilotState, now: number): void {
+    const baseMode: BaseMode = state.mode === 'timed' ? state.timedOverride.returnMode : state.mode;
+    if (
+      state.ui.minimized ||
+      state.ui.activeTab !== 'status' ||
+      baseMode !== 'simulation' ||
+      !this.meterBarEl ||
+      !this.meterValEl
+    ) {
+      return;
+    }
+    if (this.lastMeterUpdateAt !== 0 && now - this.lastMeterUpdateAt < 10_000) {
+      return;
+    }
+    this.lastMeterUpdateAt = now;
+    const meter = this.engine.getSimulationMeter(now);
+    this.meterValEl.textContent = `${meter.rollingPercent}% Avail (target ${meter.targetPercent}%)`;
+    const children = this.meterBarEl.children;
+    if (children.length === meter.buckets.length) {
+      for (let i = 0; i < meter.buckets.length; i++) {
+        const seg = children[i] as HTMLElement | undefined;
+        const bucket = meter.buckets[i];
+        if (seg && bucket) {
+          seg.dataset.state = bucket;
+        }
+      }
+      return;
+    }
+    this.meterBarEl.replaceChildren();
+    for (const bucket of meter.buckets) {
+      const seg = document.createElement('span');
+      seg.className = 'tsp-meter-seg';
+      seg.dataset.state = bucket;
+      this.meterBarEl.appendChild(seg);
+    }
   }
 
   private updateLiveBanner(state: PilotState, telemetry: RuntimeTelemetry, now: number): void {
@@ -733,6 +810,8 @@ export class PilotWidget {
     if (!this.bodyEl) {
       return;
     }
+    this.meterValEl = null;
+    this.meterBarEl = null;
     this.bodyEl.replaceChildren();
 
     if (state.ui.activeTab === 'status') {
@@ -871,6 +950,9 @@ export class PilotWidget {
       seg.dataset.state = bucket;
       meterBar.appendChild(seg);
     }
+    this.meterValEl = meterVal;
+    this.meterBarEl = meterBar;
+    this.lastMeterUpdateAt = Date.now();
 
     const pct = state.simulation.availablePercent;
     const availMins = Math.round((pct / 100) * 60);
@@ -1621,7 +1703,7 @@ export class PilotWidget {
           this.refreshAll(true);
           return;
         }
-        this.engine.notifyCalendarPayload({ value: res.events });
+        this.engine.setCalendarEvents(res.events);
         this.statusFeedback = `Checked ${res.events.length} calendar event(s).`;
         this.refreshAll(true);
       });
@@ -1694,16 +1776,16 @@ export class PilotWidget {
     footerRow.className = 'tsp-row';
     const hbLbl = document.createElement('span');
     hbLbl.className = 'tsp-row-hint';
-    hbLbl.textContent = 'Heartbeat (sec)';
+    hbLbl.textContent = 'Hidden-tab fallback (sec)';
     const hbIn = document.createElement('input');
     hbIn.type = 'number';
     hbIn.className = 'tsp-input';
     hbIn.style.width = '64px';
-    hbIn.min = '20';
-    hbIn.max = '180';
+    hbIn.min = '60';
+    hbIn.max = '300';
     hbIn.value = String(state.ui.heartbeatSeconds);
     hbIn.addEventListener('change', () => {
-      this.store.updateUi({ heartbeatSeconds: Number.parseInt(hbIn.value, 10) || 45 });
+      this.store.updateUi({ heartbeatSeconds: Number.parseInt(hbIn.value, 10) || 180 });
     });
 
     const resetBtn = document.createElement('button');
@@ -1756,6 +1838,7 @@ export class PilotWidget {
       }
       void file.text().then((raw) => {
         const res = this.store.importBackupJson(raw, 'all');
+        fileInput.value = '';
         this.statusFeedback = res.ok
           ? `Imported backup (${res.macroCount} macros).`
           : (res.error ?? 'Import failed.');
@@ -1884,10 +1967,16 @@ export class PilotWidget {
       return;
     }
     if (typeof navigator.clipboard?.writeText === 'function') {
-      void navigator.clipboard.writeText(payload).then(() => {
-        this.statusFeedback = 'Copied diagnostics JSON to clipboard.';
-        this.refreshAll(true);
-      });
+      void navigator.clipboard
+        .writeText(payload)
+        .then(() => {
+          this.statusFeedback = 'Copied diagnostics JSON to clipboard.';
+          this.refreshAll(true);
+        })
+        .catch(() => {
+          this.statusFeedback = 'Clipboard write permission denied.';
+          this.refreshAll(true);
+        });
       return;
     }
     this.statusFeedback = 'Clipboard API unavailable.';
@@ -1968,6 +2057,27 @@ export class PilotWidget {
   private installOutsideDismiss(): void {
     this.detachOutsideDismiss?.();
     const onPointerDown = (event: PointerEvent): void => {
+      const menuOpen = Boolean(this.quickMenuEl && !this.quickMenuEl.hidden);
+      if (menuOpen && event.isTrusted) {
+        const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+        const targetNode = event.target as Node | null;
+        const clickedMenu = Boolean(
+          this.quickMenuEl &&
+            (path.includes(this.quickMenuEl) ||
+              event.target === this.quickMenuEl ||
+              (targetNode && this.quickMenuEl.contains(targetNode))),
+        );
+        const clickedPill = Boolean(
+          this.pillBtn &&
+            (path.includes(this.pillBtn) ||
+              event.target === this.pillBtn ||
+              (targetNode && this.pillBtn.contains(targetNode))),
+        );
+        if (!clickedMenu && !clickedPill) {
+          this.hideQuickMenu();
+        }
+      }
+
       const ui = this.store.getState().ui;
       const shouldMinimize = shouldMinimizeOnOutsidePointerDown({
         event,
