@@ -1,6 +1,6 @@
 import { defineConfig } from 'vite';
 import monkey from 'vite-plugin-monkey';
-import pkg from './package.json';
+import pkg from './package.json' with { type: 'json' };
 
 const REPO_URL = 'https://github.com/aabaw/teams-status-pilot';
 const RELEASE_BASE = `${REPO_URL}/releases/latest/download`;

@@ -1,16 +1,16 @@
 import { fetchWorkHoursFromGraph } from '../api/workHoursSync';
 import type { PilotEngine } from '../engine/stateMachine';
 import { gmCopyText, gmRegisterMenu } from '../storage/gmBridge';
-import { type PilotStore, clearSessionDiagnostics, getSessionDiagnostics } from '../storage/store';
+import { clearSessionDiagnostics, getSessionDiagnostics, type PilotStore } from '../storage/store';
 import {
   type BaseMode,
   type CornerAnchor,
   type DayOfWeek,
   type OffHoursBehavior,
-  PRESENCE_META,
-  PRESENCE_STATUSES,
   type PilotState,
   type PilotTab,
+  PRESENCE_META,
+  PRESENCE_STATUSES,
   type PresenceStatus,
   type RuntimeTelemetry,
   type ScheduleSource,

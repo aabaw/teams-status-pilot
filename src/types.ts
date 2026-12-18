@@ -1,10 +1,5 @@
 export type PresenceStatus =
-  | 'Available'
-  | 'Busy'
-  | 'DoNotDisturb'
-  | 'BeRightBack'
-  | 'Away'
-  | 'Offline';
+  'Available' | 'Busy' | 'DoNotDisturb' | 'BeRightBack' | 'Away' | 'Offline';
 
 export interface PresenceMetadata {
   label: string;

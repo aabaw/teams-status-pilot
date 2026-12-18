@@ -9,7 +9,7 @@ import type { PilotStore } from '../storage/store';
 import type { PilotState, PresenceStatus, RuntimeTelemetry } from '../types';
 import { HumanSimulator, type RandomSource } from './humanSimulator';
 import { evaluateSchedule } from './scheduleGuard';
-import { WorkerTimer, installVisibilityKeepAlive } from './workerTimer';
+import { installVisibilityKeepAlive, WorkerTimer } from './workerTimer';
 
 export type TelemetryListener = (telemetry: RuntimeTelemetry) => void;
 

@@ -1,8 +1,8 @@
 import {
   type CornerAnchor,
-  PRESENCE_META,
   type PillPosition,
   type PilotState,
+  PRESENCE_META,
   type RuntimeTelemetry,
 } from '../types';
 

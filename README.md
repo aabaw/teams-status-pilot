@@ -4,7 +4,7 @@
 
 **Fluent-native Microsoft Teams Web presence manager for Violentmonkey**
 
-Fixed statuses  |  Organic human simulation  |  Synced working hours  |  1-click timed macros  |  Screen-share auto-cloak
+Fixed statuses | Organic human simulation | Synced working hours | 1-click timed macros | Screen-share auto-cloak
 
 <br />
 
@@ -53,11 +53,11 @@ Choose between **`24/7 Active`**, **`Teams Sync`** (passively captures or syncs 
 
 When outside your active working hours, choose how Status Pilot behaves:
 
-| Outside Working Hours Option | Pill Badge | Behavior |
-| :--- | :--- | :--- |
-| **Native Teams (idle)** *(Default)* | `Dormant - Off-hours` | Releases any forced override once and lets native Teams go idle naturally. |
-| **Appear offline** | `Offline - Off-hours` | Actively holds `Appear offline` (`OffWork`) and pauses Smart Input Yield after hours. |
-| **Appear away** | `Away - Off-hours` | Actively holds `Appear away` until your next scheduled workday begins. |
+| Outside Working Hours Option        | Pill Badge            | Behavior                                                                              |
+| :---------------------------------- | :-------------------- | :------------------------------------------------------------------------------------ |
+| **Native Teams (idle)** _(Default)_ | `Dormant - Off-hours` | Releases any forced override once and lets native Teams go idle naturally.            |
+| **Appear offline**                  | `Offline - Off-hours` | Actively holds `Appear offline` (`OffWork`) and pauses Smart Input Yield after hours. |
+| **Appear away**                     | `Away - Off-hours`    | Actively holds `Appear away` until your next scheduled workday begins.                |
 
 ### 4. Privacy, Stealth & 24h Session Guard (`Settings` Tab)
 

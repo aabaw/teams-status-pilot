@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { resetMemoryStoreForTests } from '../src/storage/gmBridge';
 import {
-  MAX_DIAGNOSTIC_ENTRIES,
-  PilotStore,
   clearSessionDiagnostics,
   getSessionDiagnostics,
+  MAX_DIAGNOSTIC_ENTRIES,
+  PilotStore,
   recordSessionDiagnostic,
 } from '../src/storage/store';
 

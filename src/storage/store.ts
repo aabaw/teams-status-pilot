@@ -1,9 +1,9 @@
 import {
   type BaseMode,
   type OffHoursBehavior,
-  PRESENCE_STATUSES,
   type PilotMode,
   type PilotState,
+  PRESENCE_STATUSES,
   type PresenceStatus,
   type ScheduleConfig,
   type SessionDiagnosticEntry,
@@ -13,7 +13,7 @@ import {
   type SyncedWorkHours,
   type UiConfig,
 } from '../types';
-import { SCHEMA_VERSION, createDefaultState } from './defaults';
+import { createDefaultState, SCHEMA_VERSION } from './defaults';
 import { gmDelete, gmGet, gmSet, gmSubscribe } from './gmBridge';
 
 export const STATE_STORAGE_KEY = 'tsp_pilot_state_v1';
