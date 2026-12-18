@@ -2,6 +2,13 @@
 
 All notable changes to **Teams Status Pilot** are documented in this file.
 
+## [0.2.0](https://github.com/aabaw/teams-status-pilot/compare/v0.1.0...v0.2.0) (2026-12-18)
+
+
+### Features
+
+* **engine:** add master pilot toggle and native schedule off-hours reset ([#7](https://github.com/aabaw/teams-status-pilot/issues/7)) ([18f08ec](https://github.com/aabaw/teams-status-pilot/commit/18f08ec59da141a77cc880b13632face8f3f7db7))
+
 ## [0.1.0](https://github.com/aabaw/teams-status-pilot/releases/tag/v0.1.0) (2026-12-17)
 
 ### Features
