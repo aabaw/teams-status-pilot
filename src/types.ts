@@ -92,7 +92,7 @@ export interface DaySchedule {
 }
 
 export type ScheduleSource = 'disabled' | 'teams-sync' | 'manual';
-export type OffHoursBehavior = 'release' | 'offline' | 'away';
+export type OffHoursBehavior = 'native' | 'offline' | 'away';
 
 export interface LunchConfig {
   enabled: boolean;
@@ -161,6 +161,8 @@ export interface UiConfig {
 
 export interface PilotState {
   schemaVersion: number;
+  pilotEnabled: boolean;
+  serverOverrideActive: boolean;
   mode: PilotMode;
   fixedStatus: PresenceStatus;
   fixedNote: string;

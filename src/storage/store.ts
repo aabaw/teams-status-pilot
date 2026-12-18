@@ -29,8 +29,14 @@ function clampInt(value: number, min: number, max: number, fallback: number): nu
   return Math.min(max, Math.max(min, Math.round(value)));
 }
 
-function isValidOffHoursBehavior(value: unknown): value is OffHoursBehavior {
-  return value === 'release' || value === 'offline' || value === 'away';
+function normalizeOffHoursBehavior(value: unknown, fallback: OffHoursBehavior): OffHoursBehavior {
+  if (value === 'native' || value === 'offline' || value === 'away') {
+    return value;
+  }
+  if (value === 'release') {
+    return 'native';
+  }
+  return fallback;
 }
 
 function isValidStatus(value: unknown): value is PresenceStatus {
@@ -99,9 +105,10 @@ function normalizeState(raw: Partial<PilotState> | null | undefined, now = Date.
   const rawSchedule: Partial<ScheduleConfig> = raw.schedule ?? {};
   const schedule: ScheduleConfig = {
     source: rawSchedule.source ?? defaults.schedule.source,
-    offHoursBehavior: isValidOffHoursBehavior(rawSchedule.offHoursBehavior)
-      ? rawSchedule.offHoursBehavior
-      : defaults.schedule.offHoursBehavior,
+    offHoursBehavior: normalizeOffHoursBehavior(
+      rawSchedule.offHoursBehavior,
+      defaults.schedule.offHoursBehavior,
+    ),
     manualDays: {
       ...defaults.schedule.manualDays,
       ...(rawSchedule.manualDays ?? {}),
@@ -165,6 +172,11 @@ function normalizeState(raw: Partial<PilotState> | null | undefined, now = Date.
 
   return {
     schemaVersion: SCHEMA_VERSION,
+    pilotEnabled: typeof raw.pilotEnabled === 'boolean' ? raw.pilotEnabled : defaults.pilotEnabled,
+    serverOverrideActive:
+      typeof raw.serverOverrideActive === 'boolean'
+        ? raw.serverOverrideActive
+        : defaults.serverOverrideActive,
     mode,
     fixedStatus: isValidStatus(raw.fixedStatus) ? raw.fixedStatus : defaults.fixedStatus,
     fixedNote: typeof raw.fixedNote === 'string' ? raw.fixedNote : defaults.fixedNote,
@@ -223,9 +235,27 @@ export class PilotStore {
     return next;
   }
 
+  setPilotEnabled(enabled: boolean): PilotState {
+    return this.update((current) => ({
+      ...current,
+      pilotEnabled: enabled,
+    }));
+  }
+
+  setServerOverrideActive(active: boolean): PilotState {
+    if (this.state.serverOverrideActive === active) {
+      return this.state;
+    }
+    return this.update((current) => ({
+      ...current,
+      serverOverrideActive: active,
+    }));
+  }
+
   setMode(mode: BaseMode): PilotState {
     return this.update((current) => ({
       ...current,
+      pilotEnabled: true,
       mode,
       timedOverride: {
         ...current.timedOverride,
@@ -237,6 +267,7 @@ export class PilotStore {
   setFixedStatus(status: PresenceStatus, activateFixedMode = true, note = ''): PilotState {
     return this.update((current) => ({
       ...current,
+      pilotEnabled: activateFixedMode ? true : current.pilotEnabled,
       mode: activateFixedMode ? 'fixed' : current.mode,
       fixedStatus: status,
       fixedNote: note.trim(),
@@ -271,6 +302,7 @@ export class PilotStore {
     return this.update(
       (current) => ({
         ...current,
+        pilotEnabled: true,
         mode: 'timed',
         timedOverride: {
           active: true,

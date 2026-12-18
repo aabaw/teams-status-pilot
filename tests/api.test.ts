@@ -243,7 +243,7 @@ describe('presenceClient and multi-source token discovery', () => {
     expect(captured?.source).toBe('storage');
     expect(captured?.baseUrl).toBe('https://teams.cloud.microsoft/ups/emea');
   });
-  it('sends OffWork activity for Offline status and resets presence with {}', async () => {
+  it('sends OffWork activity for Offline status and resets presence with empty body', async () => {
     expect(buildAvailabilityPayload('Busy')).toEqual({ availability: 'Busy' });
     expect(buildAvailabilityPayload('Offline')).toEqual({
       availability: 'Offline',
@@ -277,7 +277,7 @@ describe('presenceClient and multi-source token discovery', () => {
 
     const resetRes = await resetForcedAvailability();
     expect(resetRes.ok).toBe(true);
-    expect(calls[1]?.body).toBe('{}');
+    expect(calls[1]?.body).toBe('');
   });
 
   it('probes /ups/amer fallback if unconfirmed /ups/emea returns 404', async () => {

@@ -303,10 +303,69 @@ describe('PilotEngine stateMachine', () => {
     expect(engine.getTelemetry().effectiveStatus).toBe('Away');
     expect(pushed).toEqual(['Offline', 'Away']);
 
-    store.updateSchedule({ offHoursBehavior: 'release' });
+    store.updateSchedule({ offHoursBehavior: 'native' });
     await engine.tick(true);
     expect(engine.getTelemetry().effectiveStatus).toBeNull();
     expect(resets).toBe(1);
+  });
+  it('runs schedule in Native daytime mode and resets on return or master off', async () => {
+    const nightClock = new Date(2026, 11, 17, 22, 0, 0).getTime();
+    const dayClock = new Date(2026, 11, 18, 10, 0, 0).getTime();
+    let now = nightClock;
+    const pushed: PresenceStatus[] = [];
+    let resets = 0;
+
+    const store = new PilotStore();
+    store.updateSchedule({ source: 'manual', offHoursBehavior: 'offline' });
+    store.setMode('off');
+
+    const engine = new PilotEngine(store, {
+      now: () => now,
+      hasPresenceToken: () => true,
+      pushPresence: vi.fn(async (status: PresenceStatus) => {
+        pushed.push(status);
+        return { ok: true, httpStatus: 200, error: null };
+      }),
+      resetPresence: vi.fn(async () => {
+        resets += 1;
+        return { ok: true, httpStatus: 200, error: null };
+      }),
+    });
+
+    // At 22:00 in Native daytime mode, schedule still enforces Appear offline
+    await engine.tick(true);
+    expect(engine.getTelemetry().scheduleDormant).toBe(true);
+    expect(engine.getTelemetry().effectiveStatus).toBe('Offline');
+    expect(pushed).toEqual(['Offline']);
+    expect(store.getState().serverOverrideActive).toBe(true);
+
+    // Switching off-hours dropdown from Offline -> Native (idle) immediately resets status
+    store.updateSchedule({ offHoursBehavior: 'native' });
+    await engine.tick(true);
+    expect(resets).toBe(1);
+    expect(engine.getTelemetry().effectiveStatus).toBeNull();
+    expect(store.getState().serverOverrideActive).toBe(false);
+
+    // Re-enable Offline at night, then advance clock to 10:00 workday -> releases back to Native
+    store.updateSchedule({ offHoursBehavior: 'offline' });
+    await engine.tick(true);
+    expect(pushed).toEqual(['Offline', 'Offline']);
+
+    now = dayClock;
+    await engine.tick(false);
+    expect(engine.getTelemetry().scheduleDormant).toBe(false);
+    expect(engine.getTelemetry().effectiveStatus).toBeNull();
+    expect(resets).toBe(2);
+
+    // Lock Fixed Busy, then turn Master Pilot Active off -> releases override immediately
+    store.setFixedStatus('Busy', true);
+    await engine.tick(true);
+    expect(pushed).toEqual(['Offline', 'Offline', 'Busy']);
+
+    store.setPilotEnabled(false);
+    await engine.tick(true);
+    expect(resets).toBe(3);
+    expect(engine.getTelemetry().effectiveStatus).toBeNull();
   });
 });
 

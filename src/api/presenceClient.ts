@@ -192,7 +192,7 @@ export async function pushForcedAvailability(status: PresenceStatus): Promise<Pr
 }
 
 export async function resetForcedAvailability(): Promise<PresenceApiResult> {
-  const auth = getCapturedPresenceAuth() ?? tryCaptureTokenFromBrowserStorage();
+  let auth = getCapturedPresenceAuth() ?? tryCaptureTokenFromBrowserStorage();
   if (!auth) {
     return {
       ok: false,
@@ -202,14 +202,45 @@ export async function resetForcedAvailability(): Promise<PresenceApiResult> {
   }
 
   const fetchFn = getNativeFetch();
-  const baseUrl = auth.baseUrl.replace(/\/+$/, '');
 
   try {
-    const response = await fetchFn(`${baseUrl}/v1/me/forceavailability/`, {
+    let baseUrl = auth.baseUrl.replace(/\/+$/, '');
+    let response = await fetchFn(`${baseUrl}/v1/me/forceavailability/`, {
       method: 'PUT',
       headers: buildHeaders(auth),
-      body: '{}',
+      body: '',
     });
+
+    if ((response.status === 401 || response.status === 403) && auth.source !== 'fetch') {
+      const refreshed = refreshTokenAfterAuthError(auth.token);
+      if (refreshed) {
+        auth = refreshed;
+        baseUrl = auth.baseUrl.replace(/\/+$/, '');
+        response = await fetchFn(`${baseUrl}/v1/me/forceavailability/`, {
+          method: 'PUT',
+          headers: buildHeaders(auth),
+          body: '',
+        });
+      }
+    } else if (response.status === 404) {
+      const probed = await probeAlternateUpsRegions(fetchFn, auth, '/v1/me/forceavailability/', {
+        method: 'PUT',
+        headers: buildHeaders(auth),
+        body: '',
+      });
+      if (probed) {
+        response = probed;
+        baseUrl = (getCapturedPresenceAuth()?.baseUrl ?? baseUrl).replace(/\/+$/, '');
+      }
+    }
+
+    if (response.status === 400 || response.status === 411 || response.status === 415) {
+      response = await fetchFn(`${baseUrl}/v1/me/forceavailability/`, {
+        method: 'PUT',
+        headers: buildHeaders(auth),
+        body: '{}',
+      });
+    }
 
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) {
@@ -220,6 +251,20 @@ export async function resetForcedAvailability(): Promise<PresenceApiResult> {
         httpStatus: response.status,
         error: `Reset presence failed with HTTP ${response.status}`,
       };
+    }
+
+    const tabVisible = typeof document !== 'undefined' && document.visibilityState === 'visible';
+    if (tabVisible && auth.endpointId) {
+      await fetchFn(`${baseUrl}/v1/me/reportmyactivity/`, {
+        method: 'POST',
+        headers: buildHeaders(auth),
+        body: JSON.stringify({
+          endpointId: auth.endpointId,
+          isActive: true,
+        }),
+      }).catch(() => {
+        // Supplementary activity ping after releasing forced override
+      });
     }
 
     return {

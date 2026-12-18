@@ -62,6 +62,7 @@ export class PilotEngine {
   private unsubscribeStore: (() => void) | null = null;
   private removeInputListeners: (() => void) | null = null;
   private lastPushedStatus: PresenceStatus | null = null;
+  private holdingOffHoursOverride = false;
   private activePublishedNoteKey: string | null = null;
   private hadPublishedNote = false;
   private lastInputHandledAt = 0;
@@ -98,7 +99,7 @@ export class PilotEngine {
     this.attachUserInputListeners();
 
     this.unsubscribeStore = this.store.subscribe((nextState) => {
-      if (nextState.mode !== 'simulation') {
+      if (!nextState.pilotEnabled || nextState.mode !== 'simulation') {
         this.simulator.reset();
       }
       if (!this.suppressStoreEcho) {
@@ -174,7 +175,7 @@ export class PilotEngine {
       return;
     }
     const state = this.store.getState();
-    if (state.mode !== 'simulation') {
+    if (!state.pilotEnabled || state.mode !== 'simulation') {
       return;
     }
     const snappedBack = this.simulator.notifyUserActivity(now, state.simulation);
@@ -187,6 +188,8 @@ export class PilotEngine {
     const res = await this.resetPresenceFn();
     if (res.ok) {
       this.lastPushedStatus = null;
+      this.holdingOffHoursOverride = false;
+      this.persistServerOverrideFlag(false);
       this.updateTelemetry({ lastError: null });
     } else {
       this.updateTelemetry({ lastError: res.error });
@@ -210,6 +213,46 @@ export class PilotEngine {
       await runPromise;
     } finally {
       this.activeTickPromise = null;
+    }
+  }
+
+  private persistServerOverrideFlag(active: boolean): void {
+    if (this.store.getState().serverOverrideActive === active) {
+      return;
+    }
+    this.suppressStoreEcho = true;
+    try {
+      this.store.setServerOverrideActive(active);
+    } finally {
+      this.suppressStoreEcho = false;
+    }
+  }
+
+  private async releaseActiveOverrideIfNeeded(
+    state: PilotState,
+    tokenCaptured: boolean,
+  ): Promise<void> {
+    const hasOverride =
+      this.lastPushedStatus !== null || this.holdingOffHoursOverride || state.serverOverrideActive;
+
+    if (!hasOverride) {
+      return;
+    }
+    if (!tokenCaptured) {
+      return;
+    }
+
+    const res = await this.resetPresenceFn();
+    if (res.ok) {
+      this.lastPushedStatus = null;
+      this.holdingOffHoursOverride = false;
+      this.persistServerOverrideFlag(false);
+      this.updateTelemetry({ lastError: null });
+    } else {
+      this.updateTelemetry({
+        tokenCaptured: this.hasTokenFn(),
+        lastError: res.error,
+      });
     }
   }
 
@@ -245,6 +288,22 @@ export class PilotEngine {
       shouldForcePush = true;
     }
 
+    if (!state.pilotEnabled) {
+      this.updateTelemetry({
+        tokenCaptured,
+        scheduleDormant: false,
+        inLunchWindow: false,
+        effectiveStatus: null,
+        nextTransitionAt: null,
+      });
+
+      if (tokenCaptured && this.hadPublishedNote) {
+        await this.syncPublishedNote(null);
+      }
+      await this.releaseActiveOverrideIfNeeded(state, tokenCaptured);
+      return;
+    }
+
     const resolved = this.resolveTarget(state, now);
 
     this.updateTelemetry({
@@ -268,12 +327,7 @@ export class PilotEngine {
       if (tokenCaptured && needsNoteSync) {
         await this.syncPublishedNote(null);
       }
-      if (this.lastPushedStatus !== null && tokenCaptured) {
-        await this.resetPresenceFn().catch(() => {
-          // Best-effort release back to native Teams presence
-        });
-      }
-      this.lastPushedStatus = null;
+      await this.releaseActiveOverrideIfNeeded(state, tokenCaptured);
       return;
     }
 
@@ -283,13 +337,16 @@ export class PilotEngine {
 
     const heartbeatMs = state.ui.heartbeatSeconds * 1000;
     const statusChanged = this.lastPushedStatus !== resolved.status;
+    const leavingOffHours = !resolved.scheduleDormant && this.holdingOffHoursOverride;
     const heartbeatDue =
       this.telemetry.lastPushAt === null || now - this.telemetry.lastPushAt >= heartbeatMs;
 
-    if (shouldForcePush || statusChanged || heartbeatDue) {
+    if (leavingOffHours || shouldForcePush || statusChanged || heartbeatDue) {
       const result = await this.pushPresenceFn(resolved.status);
       if (result.ok) {
         this.lastPushedStatus = resolved.status;
+        this.holdingOffHoursOverride = resolved.scheduleDormant;
+        this.persistServerOverrideFlag(true);
         this.updateTelemetry({
           lastPushAt: now,
           lastError: null,
@@ -379,15 +436,6 @@ export class PilotEngine {
       };
     }
 
-    if (state.mode === 'off') {
-      return {
-        status: null,
-        nextTransitionAt: null,
-        scheduleDormant: false,
-        inLunchWindow: false,
-      };
-    }
-
     const scheduleEval = evaluateSchedule(state.schedule, new Date(now));
     if (!scheduleEval.active) {
       const offStatus: PresenceStatus | null =
@@ -410,6 +458,15 @@ export class PilotEngine {
         nextTransitionAt: scheduleEval.windowEndsAt,
         scheduleDormant: false,
         inLunchWindow: true,
+      };
+    }
+
+    if (state.mode === 'off') {
+      return {
+        status: null,
+        nextTransitionAt: scheduleEval.windowEndsAt,
+        scheduleDormant: false,
+        inLunchWindow: false,
       };
     }
 

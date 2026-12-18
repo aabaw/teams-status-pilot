@@ -37,10 +37,26 @@ describe('UI formatters and pill summary', () => {
     const telemetry = createBaseTelemetry();
 
     expect(buildPillSummary(state, telemetry)).toEqual({
+      primary: 'Native',
+      secondary: 'Teams',
+      badgeStatus: null,
+    });
+
+    state.schedule.source = 'manual';
+    expect(buildPillSummary(state, telemetry)).toEqual({
+      primary: 'Native',
+      secondary: 'Scheduled',
+      badgeStatus: null,
+    });
+    state.schedule.source = 'disabled';
+
+    state.pilotEnabled = false;
+    expect(buildPillSummary(state, telemetry)).toEqual({
       primary: 'Pilot Off',
       secondary: 'Native',
       badgeStatus: null,
     });
+    state.pilotEnabled = true;
 
     state.mode = 'fixed';
     state.fixedStatus = 'DoNotDisturb';

@@ -50,6 +50,8 @@ export function createDefaultMacros(): StatusMacro[] {
 export function createDefaultState(): PilotState {
   return {
     schemaVersion: SCHEMA_VERSION,
+    pilotEnabled: true,
+    serverOverrideActive: false,
     mode: 'off',
     fixedStatus: 'Available',
     fixedNote: '',
@@ -72,7 +74,7 @@ export function createDefaultState(): PilotState {
     macros: createDefaultMacros(),
     schedule: {
       source: 'disabled',
-      offHoursBehavior: 'release',
+      offHoursBehavior: 'native',
       manualDays: createDefaultWeekSchedule(),
       synced: {
         lastSyncedAt: null,

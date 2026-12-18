@@ -35,7 +35,8 @@ Fixed statuses  |  Organic human simulation  |  Synced working hours  |  1-click
 
 ### 1. Status & Human Simulation (`Status` Tab)
 
-- **Fixed Presence Lock:** Hold any native Teams presence state (`Available`, `Busy`, `Do not disturb`, `Be right back`, `Appear away`, or `Appear offline`) with unthrottled background heartbeats, or click **Reset Status** in `Off` mode to hand control back to Teams immediately.
+- **Master `Pilot Active` Switch + `Native` Daytime Mode:** Toggle the entire plugin on/off with one click, or run in **`Native`** daytime mode so Teams manages your normal workday activity while your **Lunch** and **Outside Working Hours** rules still run automatically.
+- **Fixed Presence Lock:** Hold any native Teams presence state (`Available`, `Busy`, `Do not disturb`, `Be right back`, `Appear away`, or `Appear offline`) with unthrottled background heartbeats, or click **Reset Status** to clear any manual Teams override immediately.
 - **Organic Human Simulation:** Set an hourly availability budget (`10%`-`95%`) and break range. A rolling 60-minute balance tracker schedules natural `Available` and `Away` blocks so your actual ratio stays near target.
   - **Smart Input Yield:** Typing or clicking inside Teams during a simulated `Away` break snaps you right back to `Available` (while clicks inside the Status Pilot widget itself are ignored).
   - **Call Awareness:** Automatically pauses simulated `Away` dips while you are in an active Teams call or meeting.

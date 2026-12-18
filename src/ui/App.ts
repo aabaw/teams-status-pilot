@@ -389,6 +389,7 @@ export class PilotWidget {
       state.ui.pinNotesWhenMessaged ? 1 : 0,
       state.ui.toggleShortcut,
       state.ui.heartbeatSeconds,
+      state.pilotEnabled ? 'on' : 'off',
       state.mode,
       state.fixedStatus,
       state.fixedNote,
@@ -464,7 +465,12 @@ export class PilotWidget {
       this.pillSecondaryEl.textContent = summary.secondary;
     }
     if (this.pillTokenDot) {
-      this.pillTokenDot.hidden = telemetry.tokenCaptured || state.mode === 'off';
+      const needsToken =
+        state.pilotEnabled &&
+        (state.mode !== 'off' ||
+          state.schedule.source !== 'disabled' ||
+          state.schedule.lunch.enabled);
+      this.pillTokenDot.hidden = telemetry.tokenCaptured || !needsToken;
     }
 
     if (this.headerIconSlot) {
@@ -479,6 +485,12 @@ export class PilotWidget {
 
   private updateLiveBanner(state: PilotState, telemetry: RuntimeTelemetry, now: number): void {
     if (!this.bannerEl) {
+      return;
+    }
+
+    if (!state.pilotEnabled) {
+      this.bannerEl.hidden = false;
+      this.bannerEl.textContent = 'Pilot is off - Teams manages presence natively.';
       return;
     }
 
@@ -503,7 +515,9 @@ export class PilotWidget {
       return;
     }
 
-    if (state.mode !== 'off' && !telemetry.tokenCaptured) {
+    const needsToken =
+      state.mode !== 'off' || state.schedule.source !== 'disabled' || state.schedule.lunch.enabled;
+    if (needsToken && !telemetry.tokenCaptured) {
       this.bannerEl.hidden = false;
       this.bannerEl.textContent =
         'Waiting for Teams presence token - click any chat or tab in Teams once.';
@@ -516,7 +530,7 @@ export class PilotWidget {
       return;
     }
 
-    if (state.mode !== 'off' && telemetry.scheduleDormant) {
+    if (state.pilotEnabled && telemetry.scheduleDormant) {
       this.bannerEl.hidden = false;
       if (state.schedule.offHoursBehavior === 'offline') {
         this.bannerEl.textContent = 'Outside working hours - holding Appear offline.';
@@ -568,15 +582,26 @@ export class PilotWidget {
     const modeSection = document.createElement('div');
     modeSection.className = 'tsp-section';
 
+    const masterCard = document.createElement('div');
+    masterCard.className = 'tsp-card';
+    const pilotRow = this.createCheckboxRow(
+      'Pilot Active',
+      'Master on/off switch for status control and schedule rules',
+      state.pilotEnabled,
+      (checked) => this.store.setPilotEnabled(checked),
+    );
+    masterCard.appendChild(pilotRow);
+    container.appendChild(masterCard);
+
     const modeLabel = document.createElement('div');
     modeLabel.className = 'tsp-label';
-    modeLabel.textContent = 'Operating Mode';
+    modeLabel.textContent = 'Daytime Presence Mode';
 
     const seg = document.createElement('div');
     seg.className = 'tsp-segmented';
     const baseMode: BaseMode = state.mode === 'timed' ? state.timedOverride.returnMode : state.mode;
     const modes: readonly { id: BaseMode; label: string }[] = [
-      { id: 'off', label: 'Off' },
+      { id: 'off', label: 'Native' },
       { id: 'fixed', label: 'Fixed' },
       { id: 'simulation', label: 'Human Sim' },
     ];
@@ -585,7 +610,9 @@ export class PilotWidget {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'tsp-seg-btn';
-      btn.dataset.active = String(state.mode !== 'timed' && baseMode === item.id);
+      btn.dataset.active = String(
+        state.pilotEnabled && state.mode !== 'timed' && baseMode === item.id,
+      );
       btn.textContent = item.label;
       btn.addEventListener('click', () => {
         this.store.setMode(item.id);
@@ -609,7 +636,9 @@ export class PilotWidget {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'tsp-status-btn';
-        btn.dataset.selected = String(state.mode === 'fixed' && state.fixedStatus === st);
+        btn.dataset.selected = String(
+          state.pilotEnabled && state.mode === 'fixed' && state.fixedStatus === st,
+        );
         btn.append(createPresenceBadgeSvg(st, 14));
         const txt = document.createElement('span');
         txt.textContent = PRESENCE_META[st].label;
@@ -1040,7 +1069,7 @@ export class PilotWidget {
       const offSelect = document.createElement('select');
       offSelect.className = 'tsp-select';
       const behaviors: readonly { id: OffHoursBehavior; label: string }[] = [
-        { id: 'release', label: 'Native Teams (idle)' },
+        { id: 'native', label: 'Native Teams (idle)' },
         { id: 'offline', label: 'Appear offline' },
         { id: 'away', label: 'Appear away' },
       ];
@@ -1505,8 +1534,11 @@ export class PilotWidget {
     gmRegisterMenu('Mode: Fixed Available', () => {
       this.store.setFixedStatus('Available', true);
     });
-    gmRegisterMenu('Mode: Pilot Off (Native Teams)', () => {
+    gmRegisterMenu('Mode: Native Daytime (Keep Schedule Active)', () => {
       this.store.setMode('off');
+    });
+    gmRegisterMenu('Toggle Master Pilot On / Off', () => {
+      this.store.setPilotEnabled(!this.store.getState().pilotEnabled);
     });
     gmRegisterMenu('Copy Session Diagnostics JSON', () => {
       this.copyDiagnosticsToClipboard();

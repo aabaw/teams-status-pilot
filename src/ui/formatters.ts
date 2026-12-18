@@ -52,6 +52,14 @@ export function buildPillSummary(
   telemetry: RuntimeTelemetry,
   now = Date.now(),
 ): PillSummary {
+  if (!state.pilotEnabled) {
+    return {
+      primary: 'Pilot Off',
+      secondary: 'Native',
+      badgeStatus: null,
+    };
+  }
+
   if (state.mode === 'timed' && state.timedOverride.active) {
     const meta = PRESENCE_META[state.timedOverride.status];
     const remaining = Math.max(0, state.timedOverride.expiresAt - now);
@@ -59,14 +67,6 @@ export function buildPillSummary(
       primary: meta.shortLabel,
       secondary: formatCountdown(remaining),
       badgeStatus: state.timedOverride.status,
-    };
-  }
-
-  if (state.mode === 'off') {
-    return {
-      primary: 'Pilot Off',
-      secondary: 'Native',
-      badgeStatus: null,
     };
   }
 
@@ -92,6 +92,15 @@ export function buildPillSummary(
       primary: 'Lunch',
       secondary: meta.shortLabel,
       badgeStatus: telemetry.effectiveStatus,
+    };
+  }
+
+  if (state.mode === 'off') {
+    const hasSchedule = state.schedule.source !== 'disabled' || state.schedule.lunch.enabled;
+    return {
+      primary: 'Native',
+      secondary: hasSchedule ? 'Scheduled' : 'Teams',
+      badgeStatus: null,
     };
   }
 
