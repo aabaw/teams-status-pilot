@@ -586,7 +586,7 @@ export class PilotWidget {
     masterCard.className = 'tsp-card';
     const pilotRow = this.createCheckboxRow(
       'Pilot Active',
-      'Master on/off switch for status control and schedule rules',
+      'Master switch for status control and schedule rules',
       state.pilotEnabled,
       (checked) => this.store.setPilotEnabled(checked),
     );

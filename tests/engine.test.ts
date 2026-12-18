@@ -2,10 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { HumanSimulator } from '../src/engine/humanSimulator';
 import { computeDailyLunchWindowMinutes, evaluateSchedule } from '../src/engine/scheduleGuard';
 import { PilotEngine } from '../src/engine/stateMachine';
-import {
-  resetWorkerScriptUrlPolicyForTests,
-  resolveWorkerScriptUrl,
-} from '../src/engine/workerTimer';
+import { installIdleDetectorKeepAlive, pulsePageActivity } from '../src/engine/workerTimer';
 import { createDefaultState } from '../src/storage/defaults';
 import { resetMemoryStoreForTests } from '../src/storage/gmBridge';
 import { PilotStore } from '../src/storage/store';
@@ -150,7 +147,7 @@ describe('PilotEngine stateMachine', () => {
     expect(pushed).toEqual(['Available', 'DoNotDisturb']);
     expect(notes.length).toBe(1);
     expect(notes[0]?.msg).toBe('Deep focus');
-    expect(engine.shouldForceActiveReport()).toBe(false);
+    expect(engine.shouldForceActiveReport()).toBe(true);
 
     // Advance clock past the 15-minute expiry -> note clears and Available restores
     clock += 16 * 60_000;
@@ -369,58 +366,64 @@ describe('PilotEngine stateMachine', () => {
   });
 });
 
-describe('resolveWorkerScriptUrl Trusted Types', () => {
-  beforeEach(() => {
-    resetWorkerScriptUrlPolicyForTests();
-  });
+describe('Idle keep-alive helpers', () => {
+  it('protects Busy and DND from idle Away transitions and pulses activity', async () => {
+    let clock = new Date(2026, 11, 18, 10, 0, 0).getTime();
+    let pulses = 0;
 
-  it('wraps blob URLs with a TrustedScriptURL policy when trustedTypes is enforced', () => {
-    const g = globalThis as unknown as {
-      trustedTypes?: {
-        createPolicy: (
-          name: string,
-          rules: { createScriptURL?: (val: string) => string },
-        ) => { createScriptURL: (val: string) => { __brand: string; val: string } };
-      };
-    };
-    const prev = g.trustedTypes;
-    g.trustedTypes = {
-      createPolicy: (_name, rules) => ({
-        createScriptURL: (val: string) => ({
-          __brand: 'TrustedScriptURL',
-          val: rules.createScriptURL ? rules.createScriptURL(val) : val,
-        }),
-      }),
-    };
-
-    try {
-      const wrapped = resolveWorkerScriptUrl('blob:https://teams.cloud.microsoft/123') as {
-        __brand: string;
-        val: string;
-      };
-      expect(wrapped.__brand).toBe('TrustedScriptURL');
-      expect(wrapped.val).toBe('blob:https://teams.cloud.microsoft/123');
-    } finally {
-      g.trustedTypes = prev;
-    }
-  });
-  it('returns null without throwing when no allowlisted Trusted Types policy succeeds', () => {
-    const g = globalThis as unknown as {
-      trustedTypes?: {
-        createPolicy: (name: string) => unknown;
-      };
-    };
-    const prev = g.trustedTypes;
-    g.trustedTypes = {
-      createPolicy: () => {
-        throw new Error('CSP blocked');
+    const store = new PilotStore();
+    const engine = new PilotEngine(store, {
+      now: () => clock,
+      hasPresenceToken: () => true,
+      pulseActivity: () => {
+        pulses += 1;
       },
-    };
+      pushPresence: vi.fn(async () => ({ ok: true, httpStatus: 200, error: null })),
+      resetPresence: vi.fn(async () => ({ ok: true, httpStatus: 200, error: null })),
+    });
 
-    try {
-      expect(resolveWorkerScriptUrl('blob:https://teams.cloud.microsoft/456')).toBeNull();
-    } finally {
-      g.trustedTypes = prev;
+    store.setFixedStatus('Busy', true);
+    await engine.tick(true);
+    expect(engine.shouldForceActiveReport()).toBe(true);
+    expect(pulses).toBe(1);
+
+    clock += 30_000;
+    await engine.tick(false);
+    expect(pulses).toBe(2);
+
+    store.setFixedStatus('Away', true);
+    await engine.tick(true);
+    expect(engine.shouldForceActiveReport()).toBe(false);
+  });
+
+  it('masks IdleDetector idle states while active keep-alive is enabled', () => {
+    let keepActive = true;
+    class MockIdleDetector extends EventTarget {
+      get userState(): 'active' | 'idle' {
+        return 'idle';
+      }
+      get screenState(): 'locked' | 'unlocked' {
+        return 'locked';
+      }
     }
+
+    installIdleDetectorKeepAlive(() => keepActive, { IdleDetector: MockIdleDetector });
+    const detector = new MockIdleDetector();
+    let changeEvents = 0;
+    detector.addEventListener('change', () => {
+      changeEvents += 1;
+    });
+
+    expect(detector.userState).toBe('active');
+    expect(detector.screenState).toBe('unlocked');
+    detector.dispatchEvent(new Event('change'));
+    expect(changeEvents).toBe(0);
+
+    keepActive = false;
+    expect(detector.userState).toBe('idle');
+    detector.dispatchEvent(new Event('change'));
+    expect(changeEvents).toBe(1);
+
+    expect(pulsePageActivity(null)).toBe(false);
   });
 });

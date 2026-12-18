@@ -16,6 +16,12 @@ export interface PresenceApiResult {
 }
 
 const REGIONAL_UPS_FALLBACKS = ['emea', 'amer', 'apac'] as const;
+const ACTIVE_ENDPOINT_STATUSES: ReadonlySet<PresenceStatus> = new Set([
+  'Available',
+  'Busy',
+  'DoNotDisturb',
+  'BeRightBack',
+]);
 const PINNED_NOTE_TAG = '<pinnednote></pinnednote>';
 
 function buildHeaders(auth: CapturedPresenceAuth): Record<string, string> {
@@ -164,7 +170,7 @@ export async function pushForcedAvailability(status: PresenceStatus): Promise<Pr
       };
     }
 
-    if (status === 'Available' && auth.endpointId) {
+    if (ACTIVE_ENDPOINT_STATUSES.has(status) && auth.endpointId) {
       await fetchFn(`${baseUrl}/v1/me/reportmyactivity/`, {
         method: 'POST',
         headers: buildHeaders(auth),

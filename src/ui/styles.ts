@@ -7,9 +7,15 @@ export const PILOT_STYLES = `
   --tsp-radius-pill: 999px;
   font-family: var(--tsp-font);
   color: var(--tsp-fg-1, #242424);
+  color-scheme: light;
   z-index: 2147483000;
   position: fixed;
   pointer-events: none;
+}
+
+:host([data-theme="dark"]),
+:host([data-theme="high-contrast"]) {
+  color-scheme: dark;
 }
 
 :host(.tsp-cloaked) {
@@ -114,9 +120,9 @@ export const PILOT_STYLES = `
 
 .tsp-panel {
   pointer-events: auto;
-  width: 356px;
+  width: 368px;
   max-width: calc(100vw - 24px);
-  max-height: min(560px, calc(100vh - 76px));
+  max-height: min(780px, calc(100vh - 72px));
   display: flex;
   flex-direction: column;
   background: var(--tsp-bg-1, #ffffff);
@@ -245,11 +251,27 @@ export const PILOT_STYLES = `
 }
 
 .tsp-body {
-  padding: 12px;
+  padding: 10px 12px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--tsp-stroke-1, #616161) transparent;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
+}
+
+.tsp-body::-webkit-scrollbar {
+  width: 6px;
+}
+
+.tsp-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tsp-body::-webkit-scrollbar-thumb {
+  background: var(--tsp-stroke-1, #616161);
+  border-radius: 999px;
 }
 
 .tsp-section {
@@ -325,13 +347,13 @@ export const PILOT_STYLES = `
 }
 
 .tsp-card {
-  padding: 10px;
+  padding: 9px 10px;
   border-radius: var(--tsp-radius-md);
   background: var(--tsp-bg-2, #fafafa);
   border: 1px solid var(--tsp-stroke-2, #e0e0e0);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
 }
 
 .tsp-row {
@@ -422,10 +444,14 @@ export const PILOT_STYLES = `
 
 .tsp-day-row {
   display: grid;
-  grid-template-columns: 64px 1fr auto 1fr;
+  grid-template-columns: 58px 1fr auto 1fr;
   align-items: center;
   gap: 6px;
   font-size: 12px;
+}
+
+.tsp-day-row .tsp-input {
+  height: 26px;
 }
 
 .tsp-check-label {

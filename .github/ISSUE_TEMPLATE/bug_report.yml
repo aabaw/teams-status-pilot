@@ -1,0 +1,53 @@
+name: "Bug Report"
+description: "Report an issue with Teams Status Pilot on Teams Web"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: "What happened?"
+      description: "Describe what occurred versus what you expected."
+      placeholder: "Example: Selected Fixed -> Busy, and after 6 minutes Teams showed Away."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: "Steps to reproduce"
+      placeholder: |
+        1. Open teams.cloud.microsoft
+        2. Set Status Pilot to ...
+        3. Wait ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: "Affected Mode / Area"
+      options:
+        - "Fixed Presence Mode"
+        - "Human Simulation Mode"
+        - "Timed Override / Custom Macros"
+        - "Working Hours / Off-Hours Schedule"
+        - "24h Session Timeout Guard"
+        - "UI / Fluent Theme / Screen-Share Cloak"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: "Browser, Violentmonkey & Script Version"
+      placeholder: "Edge 136 / Violentmonkey 2.31 / Teams Status Pilot v0.2.1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: "Redacted Session Diagnostics JSON (Optional)"
+      description: "Open Status Pilot -> Settings -> Copy Logs and paste here (JWTs, emails, and query strings are automatically redacted)."
+      render: json

@@ -53,7 +53,8 @@ const FRESH_TOKEN_TTL_MS = 10 * 60_000;
 const EXPIRY_SAFETY_BUFFER_MS = 20_000;
 const JWT_PATTERN = /eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}/g;
 const UPS_URL_PATTERN = /https:\/\/teams\.(?:cloud\.microsoft|microsoft\.com)\/ups\/[a-z0-9-]+/i;
-const ENDPOINT_ID_PATTERN = /"(?:endpointId|x-ms-endpoint-id)"\s*:\s*"([0-9a-fA-F-]{32,36})"/i;
+const ENDPOINT_ID_PATTERN =
+  /"(?:endpointId|endpoint_id|clientEndpointId|x-ms-endpoint-id)"\s*:\s*"([0-9a-fA-F-]{32,36})"/i;
 
 const CALL_ACTIVITIES = new Set([
   'InACall',
@@ -280,10 +281,16 @@ function inspectTextForHints(rawText: string): void {
       discoveredUpsBaseUrl = upsMatch[0];
     }
   }
-  if (rawText.includes('endpointId')) {
+  if (/endpoint/i.test(rawText)) {
     const epMatch = ENDPOINT_ID_PATTERN.exec(rawText);
     if (epMatch?.[1]) {
       discoveredEndpointId = epMatch[1];
+      if (latestPresenceAuth && !latestPresenceAuth.endpointId) {
+        latestPresenceAuth = {
+          ...latestPresenceAuth,
+          endpointId: discoveredEndpointId,
+        };
+      }
     }
   }
 }
@@ -481,8 +488,15 @@ function inspectStructuredPayload(
   }
 
   const record = value as Record<string, unknown>;
-  if (typeof record.endpointId === 'string' && record.endpointId.length >= 16) {
-    discoveredEndpointId = record.endpointId;
+  const rawEp = record.endpointId ?? record.endpoint_id ?? record.clientEndpointId;
+  if (typeof rawEp === 'string' && rawEp.length >= 16) {
+    discoveredEndpointId = rawEp;
+    if (latestPresenceAuth && !latestPresenceAuth.endpointId) {
+      latestPresenceAuth = {
+        ...latestPresenceAuth,
+        endpointId: rawEp,
+      };
+    }
   }
 
   const keys = Object.keys(record);
@@ -543,20 +557,22 @@ function hookWorkerMessaging(targetWin: Window & typeof globalThis): void {
     if (!observedWorkers.has(this)) {
       observedWorkers.add(this);
       this.addEventListener('message', (event: MessageEvent) => {
-        if (hasFreshHighConfidenceToken()) {
+        const needsHints = discoveredEndpointId === null || discoveredUpsBaseUrl === null;
+        if (hasFreshHighConfidenceToken() && !needsHints) {
           return;
         }
         const captured = inspectStructuredPayload(event.data, 'worker');
-        if (captured) {
+        if (captured && !hasFreshHighConfidenceToken()) {
           latestPresenceAuth = captured;
           currentCallbacks.onPresenceToken?.(captured);
         }
       });
     }
 
-    if (!hasFreshHighConfidenceToken()) {
+    const needsOutHints = discoveredEndpointId === null || discoveredUpsBaseUrl === null;
+    if (!hasFreshHighConfidenceToken() || needsOutHints) {
       const captured = inspectStructuredPayload(message, 'worker');
-      if (captured) {
+      if (captured && !hasFreshHighConfidenceToken()) {
         latestPresenceAuth = captured;
         currentCallbacks.onPresenceToken?.(captured);
       }

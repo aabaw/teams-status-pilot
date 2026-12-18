@@ -188,9 +188,11 @@ describe('presenceClient and multi-source token discovery', () => {
     expect(calls[0]?.url).toBe('https://teams.cloud.microsoft/ups/emea/v1/me/forceavailability/');
     expect(calls[0]?.init?.body).toBe(JSON.stringify({ availability: 'Busy' }));
 
+    expect(calls[1]?.url).toBe('https://teams.cloud.microsoft/ups/emea/v1/me/reportmyactivity/');
+
     const noteResult = await publishPresenceNote('Focusing', 1_800_000_000_000);
     expect(noteResult.ok).toBe(true);
-    expect(calls[1]?.url).toBe('https://teams.cloud.microsoft/ups/emea/v1/me/publishnote');
+    expect(calls[2]?.url).toBe('https://teams.cloud.microsoft/ups/emea/v1/me/publishnote');
   });
 
   it('prioritizes valid presence-audience JWTs over Delve/Loki or expired tokens', () => {
