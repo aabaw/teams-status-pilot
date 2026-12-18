@@ -60,6 +60,14 @@ export interface SimulationConfig {
   pauseDuringCalls: boolean;
 }
 
+export type SimulationBucketState = 'Available' | 'Away' | 'untracked';
+
+export interface SimulationMeterSnapshot {
+  targetPercent: number;
+  rollingPercent: number;
+  buckets: readonly SimulationBucketState[];
+}
+
 export interface TimedOverrideState {
   active: boolean;
   status: PresenceStatus;
@@ -76,6 +84,7 @@ export interface StatusMacro {
   status: PresenceStatus;
   durationMinutes: number;
   note: string;
+  shortcut?: string;
 }
 
 export type DayOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6;
@@ -95,6 +104,7 @@ export interface LunchConfig {
   endTime: string;
   jitterMinutes: number;
   status: 'Away' | 'BeRightBack';
+  note?: string;
 }
 
 export interface SyncedWorkHours {
@@ -107,9 +117,29 @@ export interface SyncedWorkHours {
 export interface ScheduleConfig {
   source: ScheduleSource;
   offHoursBehavior: OffHoursBehavior;
+  offHoursNote: string;
   manualDays: Record<DayOfWeek, DaySchedule>;
   synced: SyncedWorkHours;
   lunch: LunchConfig;
+}
+
+export type CalendarBusyState = 'free' | 'tentative' | 'busy' | 'oof' | 'workingElsewhere';
+
+export interface CalendarEventWindow {
+  id: string;
+  subject: string;
+  startMs: number;
+  endMs: number;
+  showAs: CalendarBusyState;
+  isAllDay: boolean;
+  isCancelled: boolean;
+}
+
+export interface CalendarYieldConfig {
+  autoYieldInMeetings: boolean;
+  includeTentative: boolean;
+  includeAllDayBusy: boolean;
+  pollMinutes: number;
 }
 
 export interface SessionGuardConfig {
@@ -134,6 +164,21 @@ export interface SessionDiagnosticEntry {
   sanitizedHtml?: string;
 }
 
+export type PresenceActivityKind =
+  | 'status-pushed'
+  | 'status-reset'
+  | 'note-updated'
+  | 'wake-recovery'
+  | 'calendar-yield'
+  | 'api-error';
+
+export interface PresenceActivityEntry {
+  timestamp: number;
+  kind: PresenceActivityKind;
+  summary: string;
+  status: PresenceStatus | null;
+}
+
 export type CornerAnchor = 'bottom-right' | 'bottom-left' | 'top-right' | 'top-left';
 export type PilotTab = 'status' | 'macros' | 'schedule' | 'settings';
 
@@ -146,6 +191,7 @@ export interface PillPosition {
 export interface UiConfig {
   autoHideOnScreenShare: boolean;
   toggleShortcut: string;
+  enableMacroShortcuts: boolean;
   hidden: boolean;
   minimized: boolean;
   activeTab: PilotTab;
@@ -165,6 +211,7 @@ export interface PilotState {
   timedOverride: TimedOverrideState;
   macros: StatusMacro[];
   schedule: ScheduleConfig;
+  calendar: CalendarYieldConfig;
   sessionGuard: SessionGuardConfig;
   ui: UiConfig;
 }
@@ -172,6 +219,8 @@ export interface PilotState {
 export interface RuntimeTelemetry {
   tokenCaptured: boolean;
   inActiveCall: boolean;
+  inCalendarMeeting: boolean;
+  calendarMeetingSubject: string | null;
   screenSharing: boolean;
   scheduleDormant: boolean;
   inLunchWindow: boolean;

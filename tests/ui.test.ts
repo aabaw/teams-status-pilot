@@ -15,6 +15,8 @@ function createBaseTelemetry(overrides: Partial<RuntimeTelemetry> = {}): Runtime
   return {
     tokenCaptured: true,
     inActiveCall: false,
+    inCalendarMeeting: false,
+    calendarMeetingSubject: null,
     screenSharing: false,
     scheduleDormant: false,
     inLunchWindow: false,

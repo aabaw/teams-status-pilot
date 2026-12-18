@@ -18,6 +18,7 @@ export interface InterceptorCallbacks {
   onPresenceToken?: (auth: CapturedPresenceAuth) => void;
   onGraphToken?: (auth: CapturedGraphAuth) => void;
   onWorkHoursPayload?: (url: string, payload: unknown) => void;
+  onCalendarEvents?: (url: string, payload: unknown) => void;
   onCallActivityChange?: (inCall: boolean) => void;
   onScreenShareChange?: (sharing: boolean) => void;
   onAuthFailure?: (url: string, status: number) => void;
@@ -748,6 +749,13 @@ export function invalidateCapturedPresenceAuth(): void {
   latestPresenceAuth = null;
 }
 
+export function revalidateCapturedPresenceAuth(nowMs = Date.now()): CapturedPresenceAuth | null {
+  if (latestPresenceAuth && !isCurrentTokenUsable(nowMs)) {
+    latestPresenceAuth = null;
+  }
+  return tryCaptureTokenFromBrowserStorage();
+}
+
 export function hasConfirmedUpsBaseUrl(): boolean {
   return discoveredUpsBaseUrl !== null || latestPresenceAuth?.source === 'fetch';
 }
@@ -942,6 +950,16 @@ export function installInterceptors(callbacks: InterceptorCallbacks = {}): void 
         .json()
         .then((data: unknown) => {
           currentCallbacks.onWorkHoursPayload?.(url, data);
+        })
+        .catch(() => {
+          // Ignore non-JSON bodies
+        });
+    } else if (response.ok && url.toLowerCase().includes('calendarview')) {
+      response
+        .clone()
+        .json()
+        .then((data: unknown) => {
+          currentCallbacks.onCalendarEvents?.(url, data);
         })
         .catch(() => {
           // Ignore non-JSON bodies

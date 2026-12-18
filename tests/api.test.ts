@@ -188,11 +188,9 @@ describe('presenceClient and multi-source token discovery', () => {
     expect(calls[0]?.url).toBe('https://teams.cloud.microsoft/ups/emea/v1/me/forceavailability/');
     expect(calls[0]?.init?.body).toBe(JSON.stringify({ availability: 'Busy' }));
 
-    expect(calls[1]?.url).toBe('https://teams.cloud.microsoft/ups/emea/v1/me/reportmyactivity/');
-
     const noteResult = await publishPresenceNote('Focusing', 1_800_000_000_000);
     expect(noteResult.ok).toBe(true);
-    expect(calls[2]?.url).toBe('https://teams.cloud.microsoft/ups/emea/v1/me/publishnote');
+    expect(calls[1]?.url).toBe('https://teams.cloud.microsoft/ups/emea/v1/me/publishnote');
   });
 
   it('prioritizes valid presence-audience JWTs over Delve/Loki or expired tokens', () => {
@@ -312,5 +310,48 @@ describe('presenceClient and multi-source token discovery', () => {
       'https://teams.cloud.microsoft/ups/emea/v1/me/forceavailability/',
       'https://teams.cloud.microsoft/ups/amer/v1/me/forceavailability/',
     ]);
+  });
+
+  it('parses calendarView events and detects active blocking meetings', async () => {
+    const { fetchCalendarViewFromGraph, findActiveBlockingMeeting, parseCalendarEventsPayload } =
+      await import('../src/api/calendarSync');
+    const now = new Date('2026-12-18T10:30:00.000Z').getTime();
+
+    const events = parseCalendarEventsPayload({
+      value: [
+        {
+          id: 'ev-1',
+          subject: 'Sprint Sync',
+          start: { dateTime: '2026-12-18T10:00:00.000Z', timeZone: 'UTC' },
+          end: { dateTime: '2026-12-18T11:00:00.000Z', timeZone: 'UTC' },
+          showAs: 'busy',
+        },
+        {
+          id: 'ev-2',
+          subject: 'Optional Review',
+          start: { dateTime: '2026-12-18T10:00:00.000Z', timeZone: 'UTC' },
+          end: { dateTime: '2026-12-18T11:00:00.000Z', timeZone: 'UTC' },
+          showAs: 'tentative',
+        },
+      ],
+    });
+
+    expect(events.length).toBe(2);
+    expect(
+      findActiveBlockingMeeting(
+        events,
+        {
+          autoYieldInMeetings: true,
+          includeTentative: false,
+          includeAllDayBusy: false,
+          pollMinutes: 10,
+        },
+        now,
+      )?.subject,
+    ).toBe('Sprint Sync');
+
+    const missingToken = await fetchCalendarViewFromGraph(now);
+    expect(missingToken.events).toEqual([]);
+    expect(missingToken.error).toContain('No Graph token');
   });
 });

@@ -1,14 +1,19 @@
-import { getCapturedPresenceAuth } from '../api/interceptor';
+import {
+  fetchCalendarViewFromGraph,
+  findActiveBlockingMeeting,
+  parseCalendarEventsPayload,
+} from '../api/calendarSync';
+import { getCapturedPresenceAuth, revalidateCapturedPresenceAuth } from '../api/interceptor';
 import {
   type PresenceApiResult,
   publishPresenceNote,
   pushForcedAvailability,
   resetForcedAvailability,
 } from '../api/presenceClient';
-import type { PilotStore } from '../storage/store';
-import type { PilotState, PresenceStatus, RuntimeTelemetry } from '../types';
+import { type PilotStore, recordPresenceActivity } from '../storage/store';
+import type { CalendarEventWindow, PilotState, PresenceStatus, RuntimeTelemetry } from '../types';
 import { HumanSimulator, type RandomSource } from './humanSimulator';
-import { evaluateSchedule } from './scheduleGuard';
+import { computeDailyLunchWindowMinutes, evaluateSchedule } from './scheduleGuard';
 import {
   installVisibilityKeepAlive,
   pulsePageActivity,
@@ -26,7 +31,12 @@ export interface EngineDependencies {
     expiresAt: number | null,
     pinWhenMessaged?: boolean,
   ) => Promise<PresenceApiResult>;
+  fetchCalendarEvents?: (
+    nowMs: number,
+    lookaheadHours?: number,
+  ) => Promise<{ events: CalendarEventWindow[]; error: string | null }>;
   hasPresenceToken?: () => boolean;
+  revalidateToken?: (nowMs: number) => boolean;
   pulseActivity?: () => void;
   now?: () => number;
   random?: RandomSource;
@@ -68,19 +78,29 @@ export class PilotEngine {
     expiresAt: number | null,
     pinWhenMessaged?: boolean,
   ) => Promise<PresenceApiResult>;
+  private readonly fetchCalendarFn: (
+    nowMs: number,
+    lookaheadHours?: number,
+  ) => Promise<{ events: CalendarEventWindow[]; error: string | null }>;
   private readonly hasTokenFn: () => boolean;
+  private readonly revalidateTokenFn: (nowMs: number) => boolean;
   private readonly activityPulseFn: () => void;
   private readonly nowFn: () => number;
   private readonly tickIntervalMs: number;
 
   private unsubscribeStore: (() => void) | null = null;
   private removeInputListeners: (() => void) | null = null;
+  private detachWakeListeners: (() => void) | null = null;
   private lastPushedStatus: PresenceStatus | null = null;
   private holdingOffHoursOverride = false;
   private activePublishedNoteKey: string | null = null;
   private hadPublishedNote = false;
   private lastInputHandledAt = 0;
   private lastActivityPulseAt = 0;
+  private lastTickWallClockAt = 0;
+  private lastCalendarPollAt = 0;
+  private calendarPollInFlight = false;
+  private cachedCalendarEvents: CalendarEventWindow[] = [];
   private activeTickPromise: Promise<void> | null = null;
   private pendingRerun = false;
   private pendingForcePush = false;
@@ -89,6 +109,8 @@ export class PilotEngine {
   private telemetry: RuntimeTelemetry = {
     tokenCaptured: false,
     inActiveCall: false,
+    inCalendarMeeting: false,
+    calendarMeetingSubject: null,
     screenSharing: false,
     scheduleDormant: false,
     inLunchWindow: false,
@@ -104,7 +126,10 @@ export class PilotEngine {
     this.pushPresenceFn = deps.pushPresence ?? pushForcedAvailability;
     this.resetPresenceFn = deps.resetPresence ?? resetForcedAvailability;
     this.publishNoteFn = deps.publishNote ?? publishPresenceNote;
+    this.fetchCalendarFn = deps.fetchCalendarEvents ?? fetchCalendarViewFromGraph;
     this.hasTokenFn = deps.hasPresenceToken ?? (() => getCapturedPresenceAuth() !== null);
+    this.revalidateTokenFn =
+      deps.revalidateToken ?? ((nowMs: number) => revalidateCapturedPresenceAuth(nowMs) !== null);
     this.activityPulseFn = deps.pulseActivity ?? (() => void pulsePageActivity());
     this.nowFn = deps.now ?? Date.now;
     this.tickIntervalMs = deps.tickIntervalMs ?? DEFAULT_TICK_MS;
@@ -113,6 +138,7 @@ export class PilotEngine {
   start(): void {
     installVisibilityKeepAlive(() => this.shouldForceActiveReport());
     this.attachUserInputListeners();
+    this.attachWakeListeners();
 
     this.unsubscribeStore = this.store.subscribe((nextState) => {
       if (!nextState.pilotEnabled || nextState.mode !== 'simulation') {
@@ -141,10 +167,19 @@ export class PilotEngine {
       this.removeInputListeners();
       this.removeInputListeners = null;
     }
+    if (this.detachWakeListeners) {
+      this.detachWakeListeners();
+      this.detachWakeListeners = null;
+    }
   }
 
   getTelemetry(): RuntimeTelemetry {
     return this.telemetry;
+  }
+
+  getSimulationMeter(now = this.nowFn()) {
+    const state = this.store.getState();
+    return this.simulator.getMeterSnapshot(now, state.simulation, 60);
   }
 
   subscribeTelemetry(listener: TelemetryListener): () => void {
@@ -172,7 +207,22 @@ export class PilotEngine {
       return;
     }
     this.updateTelemetry({ inActiveCall });
+    recordPresenceActivity({
+      timestamp: this.nowFn(),
+      kind: 'status-reset',
+      summary: inActiveCall ? 'Active call detected - yielding presence' : 'Call ended',
+      status: null,
+    });
     void this.tick(true);
+  }
+
+  notifyCalendarPayload(payload: unknown): void {
+    const parsed = parseCalendarEventsPayload(payload);
+    if (parsed.length === 0) {
+      return;
+    }
+    this.cachedCalendarEvents = parsed;
+    void this.tick(false);
   }
 
   notifyScreenSharing(screenSharing: boolean): void {
@@ -209,8 +259,20 @@ export class PilotEngine {
       this.holdingOffHoursOverride = false;
       this.persistServerOverrideFlag(false);
       this.updateTelemetry({ lastError: null });
+      recordPresenceActivity({
+        timestamp: this.nowFn(),
+        kind: 'status-reset',
+        summary: 'Released manual override to native Teams',
+        status: null,
+      });
     } else {
       this.updateTelemetry({ lastError: res.error });
+      recordPresenceActivity({
+        timestamp: this.nowFn(),
+        kind: 'api-error',
+        summary: res.error ?? 'Reset failed',
+        status: null,
+      });
     }
     return res;
   }
@@ -249,6 +311,7 @@ export class PilotEngine {
   private async releaseActiveOverrideIfNeeded(
     state: PilotState,
     tokenCaptured: boolean,
+    now: number,
   ): Promise<void> {
     const hasOverride =
       this.lastPushedStatus !== null || this.holdingOffHoursOverride || state.serverOverrideActive;
@@ -263,12 +326,43 @@ export class PilotEngine {
       this.holdingOffHoursOverride = false;
       this.persistServerOverrideFlag(false);
       this.updateTelemetry({ lastError: null });
+      recordPresenceActivity({
+        timestamp: now,
+        kind: 'status-reset',
+        summary: 'Released override to native Teams',
+        status: null,
+      });
     } else {
       this.updateTelemetry({
         tokenCaptured: this.hasTokenFn(),
         lastError: res.error,
       });
     }
+  }
+
+  private maybePollCalendar(state: PilotState, now: number): void {
+    if (!state.calendar.autoYieldInMeetings || this.calendarPollInFlight) {
+      return;
+    }
+    const pollMs = Math.max(2, state.calendar.pollMinutes) * 60_000;
+    if (this.lastCalendarPollAt !== 0 && now - this.lastCalendarPollAt < pollMs) {
+      return;
+    }
+    this.lastCalendarPollAt = now;
+    this.calendarPollInFlight = true;
+    void this.fetchCalendarFn(now, 12)
+      .then((res) => {
+        if (res.events.length > 0) {
+          this.cachedCalendarEvents = res.events;
+          void this.tick(false);
+        }
+      })
+      .catch(() => {
+        // Passive calendar cache remains available
+      })
+      .finally(() => {
+        this.calendarPollInFlight = false;
+      });
   }
 
   private async runTickLoop(initialForcePush: boolean): Promise<void> {
@@ -288,6 +382,26 @@ export class PilotEngine {
     let shouldForcePush = initialForcePush;
     const now = this.nowFn();
     let state = this.store.getState();
+
+    // Detect laptop sleep / hibernate / tab freeze via wall-clock gap
+    const wakeThresholdMs = Math.max(20_000, this.tickIntervalMs * 3);
+    const wokeFromSleep =
+      this.lastTickWallClockAt > 0 && now - this.lastTickWallClockAt >= wakeThresholdMs;
+    this.lastTickWallClockAt = now;
+
+    if (wokeFromSleep) {
+      this.revalidateTokenFn(now);
+      this.activePublishedNoteKey = null;
+      this.lastPushedStatus = null;
+      shouldForcePush = true;
+      recordPresenceActivity({
+        timestamp: now,
+        kind: 'wake-recovery',
+        summary: 'Wake/reconnect detected - re-validating token & syncing',
+        status: null,
+      });
+    }
+
     const tokenCaptured = this.hasTokenFn();
 
     if (
@@ -308,6 +422,8 @@ export class PilotEngine {
       this.lastActivityPulseAt = 0;
       this.updateTelemetry({
         tokenCaptured,
+        inCalendarMeeting: false,
+        calendarMeetingSubject: null,
         scheduleDormant: false,
         inLunchWindow: false,
         effectiveStatus: null,
@@ -317,27 +433,43 @@ export class PilotEngine {
       if (tokenCaptured && this.hadPublishedNote) {
         await this.syncPublishedNote(null);
       }
-      await this.releaseActiveOverrideIfNeeded(state, tokenCaptured);
+      await this.releaseActiveOverrideIfNeeded(state, tokenCaptured, now);
       return;
     }
 
-    const resolved = this.resolveTarget(state, now);
+    this.maybePollCalendar(state, now);
+
+    const activeMeeting = findActiveBlockingMeeting(this.cachedCalendarEvents, state.calendar, now);
+    const calendarYieldActive =
+      state.mode !== 'timed' && !this.telemetry.scheduleDormant && activeMeeting !== null;
+
+    if (calendarYieldActive !== this.telemetry.inCalendarMeeting) {
+      recordPresenceActivity({
+        timestamp: now,
+        kind: 'calendar-yield',
+        summary: calendarYieldActive
+          ? `Calendar yield: ${activeMeeting?.subject ?? 'Meeting'}`
+          : 'Calendar meeting ended - resuming Pilot',
+        status: null,
+      });
+    }
+
+    const resolved = this.resolveTarget(state, now, calendarYieldActive);
     const keepClientActive =
       resolved.status !== null && IDLE_PROTECTED_STATUSES.has(resolved.status);
     syncWebLockKeepAlive(keepClientActive);
 
     this.updateTelemetry({
       tokenCaptured,
+      inCalendarMeeting: calendarYieldActive,
+      calendarMeetingSubject: calendarYieldActive ? (activeMeeting?.subject ?? 'Meeting') : null,
       scheduleDormant: resolved.scheduleDormant,
       inLunchWindow: resolved.inLunchWindow,
       effectiveStatus: resolved.status,
       nextTransitionAt: resolved.nextTransitionAt,
     });
 
-    const desiredNote = this.resolveDesiredNote(
-      state,
-      resolved.status !== null && !resolved.scheduleDormant,
-    );
+    const desiredNote = this.resolveDesiredNote(state, now, resolved.status !== null);
     const needsNoteSync =
       desiredNote === null
         ? this.hadPublishedNote
@@ -348,7 +480,7 @@ export class PilotEngine {
       if (tokenCaptured && needsNoteSync) {
         await this.syncPublishedNote(null);
       }
-      await this.releaseActiveOverrideIfNeeded(state, tokenCaptured);
+      await this.releaseActiveOverrideIfNeeded(state, tokenCaptured, now);
       return;
     }
 
@@ -377,6 +509,7 @@ export class PilotEngine {
     if (leavingOffHours || shouldForcePush || statusChanged || heartbeatDue) {
       const result = await this.pushPresenceFn(resolved.status);
       if (result.ok) {
+        const previousStatus = this.lastPushedStatus;
         this.lastPushedStatus = resolved.status;
         this.holdingOffHoursOverride = resolved.scheduleDormant;
         this.persistServerOverrideFlag(true);
@@ -384,10 +517,28 @@ export class PilotEngine {
           lastPushAt: now,
           lastError: null,
         });
+        if (previousStatus !== resolved.status || wokeFromSleep) {
+          recordPresenceActivity({
+            timestamp: now,
+            kind: 'status-pushed',
+            summary: resolved.scheduleDormant
+              ? `Off-hours -> ${resolved.status}`
+              : resolved.inLunchWindow
+                ? `Lunch -> ${resolved.status}`
+                : `Active -> ${resolved.status}`,
+            status: resolved.status,
+          });
+        }
       } else {
         this.updateTelemetry({
           tokenCaptured: this.hasTokenFn(),
           lastError: result.error,
+        });
+        recordPresenceActivity({
+          timestamp: now,
+          kind: 'api-error',
+          summary: result.error ?? 'Presence push failed',
+          status: resolved.status,
         });
       }
     }
@@ -399,12 +550,14 @@ export class PilotEngine {
 
   private resolveDesiredNote(
     state: PilotState,
+    now: number,
     isActivelyManagingPresence: boolean,
   ): { key: string; message: string; expiresAt: number | null; pin: boolean } | null {
     if (!isActivelyManagingPresence) {
       return null;
     }
     const pin = state.ui.pinNotesWhenMessaged;
+
     if (state.mode === 'timed' && state.timedOverride.note.trim().length > 0) {
       const msg = state.timedOverride.note.trim();
       return {
@@ -414,6 +567,43 @@ export class PilotEngine {
         pin,
       };
     }
+
+    const scheduleEval = evaluateSchedule(state.schedule, new Date(now));
+    if (!scheduleEval.active) {
+      const offNote = state.schedule.offHoursNote.trim();
+      if (offNote.length > 0) {
+        return {
+          key: `off-hours:${pin ? 1 : 0}:${offNote}`,
+          message: offNote,
+          expiresAt: null,
+          pin,
+        };
+      }
+      return null;
+    }
+
+    if (scheduleEval.inLunch) {
+      const lunchNote = (state.schedule.lunch.note ?? '').trim();
+      if (lunchNote.length > 0) {
+        const dayKey = new Date(now).toISOString().slice(0, 10);
+        const win = computeDailyLunchWindowMinutes(
+          dayKey,
+          state.schedule.lunch.startTime,
+          state.schedule.lunch.endTime,
+          state.schedule.lunch.jitterMinutes,
+        );
+        const lunchExpiresAt = new Date(now);
+        lunchExpiresAt.setHours(Math.floor(win.endMinutes / 60), win.endMinutes % 60, 0, 0);
+        return {
+          key: `lunch:${dayKey}:${pin ? 1 : 0}:${lunchNote}`,
+          message: lunchNote,
+          expiresAt: lunchExpiresAt.getTime(),
+          pin,
+        };
+      }
+      return null;
+    }
+
     if (state.mode === 'fixed' && state.fixedNote.trim().length > 0) {
       const msg = state.fixedNote.trim();
       return {
@@ -435,6 +625,12 @@ export class PilotEngine {
         if (clearRes.ok) {
           this.hadPublishedNote = false;
           this.activePublishedNoteKey = null;
+          recordPresenceActivity({
+            timestamp: this.nowFn(),
+            kind: 'note-updated',
+            summary: 'Cleared Teams status note',
+            status: null,
+          });
         }
       }
       return;
@@ -448,12 +644,19 @@ export class PilotEngine {
     if (pubRes.ok) {
       this.activePublishedNoteKey = desired.key;
       this.hadPublishedNote = true;
+      recordPresenceActivity({
+        timestamp: this.nowFn(),
+        kind: 'note-updated',
+        summary: `Note: "${desired.message}"`,
+        status: null,
+      });
     }
   }
 
   private resolveTarget(
     state: PilotState,
     now: number,
+    calendarYieldActive: boolean,
   ): {
     status: PresenceStatus | null;
     nextTransitionAt: number | null;
@@ -491,6 +694,15 @@ export class PilotEngine {
         nextTransitionAt: scheduleEval.windowEndsAt,
         scheduleDormant: false,
         inLunchWindow: true,
+      };
+    }
+
+    if (calendarYieldActive) {
+      return {
+        status: null,
+        nextTransitionAt: null,
+        scheduleDormant: false,
+        inLunchWindow: false,
       };
     }
 
@@ -549,6 +761,29 @@ export class PilotEngine {
       for (const eventName of events) {
         window.removeEventListener(eventName, onInput, true);
       }
+    };
+  }
+
+  private attachWakeListeners(): void {
+    if (typeof window === 'undefined' || this.detachWakeListeners) {
+      return;
+    }
+    const onReconnect = (): void => {
+      const now = this.nowFn();
+      this.revalidateTokenFn(now);
+      this.activePublishedNoteKey = null;
+      this.lastPushedStatus = null;
+      recordPresenceActivity({
+        timestamp: now,
+        kind: 'wake-recovery',
+        summary: 'Network reconnected - re-validating token',
+        status: null,
+      });
+      void this.tick(true);
+    };
+    window.addEventListener('online', onReconnect);
+    this.detachWakeListeners = () => {
+      window.removeEventListener('online', onReconnect);
     };
   }
 

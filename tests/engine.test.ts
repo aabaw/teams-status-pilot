@@ -426,4 +426,90 @@ describe('Idle keep-alive helpers', () => {
 
     expect(pulsePageActivity(null)).toBe(false);
   });
+
+  it('recovers from sleep gaps, publishes lunch/off-hours notes, and yields to calendar', async () => {
+    let clock = new Date(2026, 11, 18, 10, 0, 0).getTime();
+    const pushed: PresenceStatus[] = [];
+    const notes: Array<{ msg: string; exp: number | null }> = [];
+    let revalidated = 0;
+
+    const store = new PilotStore();
+    store.updateSchedule({
+      source: 'manual',
+      offHoursBehavior: 'offline',
+      offHoursNote: 'Offline until 09:00',
+      lunch: {
+        enabled: true,
+        startTime: '12:30',
+        endTime: '13:30',
+        jitterMinutes: 0,
+        status: 'Away',
+        note: 'Out for lunch',
+      },
+    });
+    store.updateCalendarYield({ autoYieldInMeetings: true, includeTentative: false });
+    store.setFixedStatus('Busy', true);
+
+    const engine = new PilotEngine(store, {
+      now: () => clock,
+      hasPresenceToken: () => true,
+      revalidateToken: () => {
+        revalidated += 1;
+        return true;
+      },
+      pushPresence: vi.fn(async (status: PresenceStatus) => {
+        pushed.push(status);
+        return { ok: true, httpStatus: 200, error: null };
+      }),
+      publishNote: vi.fn(async (msg: string, exp: number | null) => {
+        notes.push({ msg, exp });
+        return { ok: true, httpStatus: 200, error: null };
+      }),
+    });
+
+    await engine.tick(true);
+    expect(pushed).toEqual(['Busy']);
+
+    // Simulate laptop sleep/suspend gap of 10 minutes
+    clock += 10 * 60_000;
+    await engine.tick(false);
+    expect(revalidated).toBe(1);
+    expect(pushed.length).toBe(2);
+
+    // Calendar meeting starts -> yields to native Teams
+    engine.notifyCalendarPayload({
+      value: [
+        {
+          id: 'm-1',
+          subject: 'Design Review',
+          start: { dateTime: new Date(clock - 60_000).toISOString(), timeZone: 'UTC' },
+          end: { dateTime: new Date(clock + 30 * 60_000).toISOString(), timeZone: 'UTC' },
+          showAs: 'busy',
+        },
+      ],
+    });
+    await engine.tick(true);
+    expect(engine.getTelemetry().inCalendarMeeting).toBe(true);
+    expect(engine.getTelemetry().effectiveStatus).toBeNull();
+
+    // Lunch window publishes lunch note
+    clock = new Date(2026, 11, 18, 12, 45, 0).getTime();
+    await engine.tick(true);
+    expect(notes.some((n) => n.msg === 'Out for lunch')).toBe(true);
+
+    // Off-hours publishes off-hours note
+    clock = new Date(2026, 11, 18, 22, 0, 0).getTime();
+    await engine.tick(true);
+    expect(notes.some((n) => n.msg === 'Offline until 09:00')).toBe(true);
+
+    // Backup export/import roundtrip & activity mini-log
+    const { clearPresenceActivityLog, getPresenceActivityLog } = await import(
+      '../src/storage/store'
+    );
+    clearPresenceActivityLog();
+    const backup = store.exportBackupJson(clock);
+    const importRes = store.importBackupJson(backup, 'all', clock);
+    expect(importRes.ok).toBe(true);
+    expect(getPresenceActivityLog().length).toBe(0);
+  });
 });

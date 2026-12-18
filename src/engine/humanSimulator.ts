@@ -1,4 +1,4 @@
-import type { SimulationConfig } from '../types';
+import type { SimulationBucketState, SimulationConfig, SimulationMeterSnapshot } from '../types';
 
 export type SimulatedStatus = 'Available' | 'Away';
 
@@ -190,6 +190,61 @@ export class HumanSimulator {
       return fallbackRatio;
     }
     return availMs / totalMs;
+  }
+
+  getMeterSnapshot(
+    now: number,
+    config: SimulationConfig,
+    bucketCount = 60,
+  ): SimulationMeterSnapshot {
+    const safeCount = Math.max(12, Math.min(120, Math.round(bucketCount)));
+    const bucketMs = ROLLING_WINDOW_MS / safeCount;
+    const windowStart = now - ROLLING_WINDOW_MS;
+    const buckets: SimulationBucketState[] = [];
+
+    for (let i = 0; i < safeCount; i++) {
+      const bStart = windowStart + i * bucketMs;
+      const bEnd = bStart + bucketMs;
+      let availMs = 0;
+      let awayMs = 0;
+
+      for (const seg of this.history) {
+        const s = Math.max(bStart, seg.start);
+        const e = Math.min(bEnd, seg.end);
+        if (e > s) {
+          if (seg.status === 'Available') {
+            availMs += e - s;
+          } else {
+            awayMs += e - s;
+          }
+        }
+      }
+
+      if (this.phaseStartedAt > 0 && now > this.phaseStartedAt) {
+        const s = Math.max(bStart, this.phaseStartedAt);
+        const e = Math.min(bEnd, now);
+        if (e > s) {
+          if (this.currentStatus === 'Available') {
+            availMs += e - s;
+          } else {
+            awayMs += e - s;
+          }
+        }
+      }
+
+      if (availMs === 0 && awayMs === 0) {
+        buckets.push('untracked');
+      } else {
+        buckets.push(availMs >= awayMs ? 'Available' : 'Away');
+      }
+    }
+
+    const ratio = this.computeRollingRatio(now, config.availablePercent / 100);
+    return {
+      targetPercent: config.availablePercent,
+      rollingPercent: Math.round(ratio * 100),
+      buckets,
+    };
   }
 
   private randomBetween(min: number, max: number): number {

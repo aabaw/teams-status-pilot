@@ -22,6 +22,7 @@ export function createDefaultMacros(): StatusMacro[] {
       status: 'DoNotDisturb',
       durationMinutes: 60,
       note: 'Heads down focusing - ping if urgent',
+      shortcut: '',
     },
     {
       id: 'quick-break',
@@ -29,6 +30,7 @@ export function createDefaultMacros(): StatusMacro[] {
       status: 'BeRightBack',
       durationMinutes: 15,
       note: '',
+      shortcut: '',
     },
     {
       id: 'heads-down',
@@ -36,6 +38,7 @@ export function createDefaultMacros(): StatusMacro[] {
       status: 'Busy',
       durationMinutes: 45,
       note: '',
+      shortcut: '',
     },
     {
       id: 'lunch-break',
@@ -43,6 +46,7 @@ export function createDefaultMacros(): StatusMacro[] {
       status: 'Away',
       durationMinutes: 60,
       note: 'Out for lunch',
+      shortcut: '',
     },
   ];
 }
@@ -75,6 +79,7 @@ export function createDefaultState(): PilotState {
     schedule: {
       source: 'disabled',
       offHoursBehavior: 'native',
+      offHoursNote: '',
       manualDays: createDefaultWeekSchedule(),
       synced: {
         lastSyncedAt: null,
@@ -88,7 +93,14 @@ export function createDefaultState(): PilotState {
         endTime: '13:30',
         jitterMinutes: 10,
         status: 'Away',
+        note: '',
       },
+    },
+    calendar: {
+      autoYieldInMeetings: false,
+      includeTentative: false,
+      includeAllDayBusy: false,
+      pollMinutes: 10,
     },
     sessionGuard: {
       autoRecoverSession: true,
@@ -99,6 +111,7 @@ export function createDefaultState(): PilotState {
     ui: {
       autoHideOnScreenShare: true,
       toggleShortcut: 'Alt+Shift+P',
+      enableMacroShortcuts: true,
       hidden: false,
       minimized: true,
       activeTab: 'status',

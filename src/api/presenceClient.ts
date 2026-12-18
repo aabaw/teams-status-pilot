@@ -16,12 +16,6 @@ export interface PresenceApiResult {
 }
 
 const REGIONAL_UPS_FALLBACKS = ['emea', 'amer', 'apac'] as const;
-const ACTIVE_ENDPOINT_STATUSES: ReadonlySet<PresenceStatus> = new Set([
-  'Available',
-  'Busy',
-  'DoNotDisturb',
-  'BeRightBack',
-]);
 const PINNED_NOTE_TAG = '<pinnednote></pinnednote>';
 
 function buildHeaders(auth: CapturedPresenceAuth): Record<string, string> {
@@ -155,7 +149,6 @@ export async function pushForcedAvailability(status: PresenceStatus): Promise<Pr
       });
       if (probed) {
         response = probed;
-        baseUrl = (getCapturedPresenceAuth()?.baseUrl ?? baseUrl).replace(/\/+$/, '');
       }
     }
 
@@ -168,19 +161,6 @@ export async function pushForcedAvailability(status: PresenceStatus): Promise<Pr
         httpStatus: response.status,
         error: `Presence endpoint returned HTTP ${response.status} (${auth.source})`,
       };
-    }
-
-    if (ACTIVE_ENDPOINT_STATUSES.has(status) && auth.endpointId) {
-      await fetchFn(`${baseUrl}/v1/me/reportmyactivity/`, {
-        method: 'POST',
-        headers: buildHeaders(auth),
-        body: JSON.stringify({
-          endpointId: auth.endpointId,
-          isActive: true,
-        }),
-      }).catch(() => {
-        // Activity heartbeat is supplementary to forceavailability
-      });
     }
 
     return {
@@ -210,7 +190,7 @@ export async function resetForcedAvailability(): Promise<PresenceApiResult> {
   const fetchFn = getNativeFetch();
 
   try {
-    let baseUrl = auth.baseUrl.replace(/\/+$/, '');
+    const baseUrl = auth.baseUrl.replace(/\/+$/, '');
     let response = await fetchFn(`${baseUrl}/v1/me/forceavailability/`, {
       method: 'PUT',
       headers: buildHeaders(auth),
@@ -221,8 +201,8 @@ export async function resetForcedAvailability(): Promise<PresenceApiResult> {
       const refreshed = refreshTokenAfterAuthError(auth.token);
       if (refreshed) {
         auth = refreshed;
-        baseUrl = auth.baseUrl.replace(/\/+$/, '');
-        response = await fetchFn(`${baseUrl}/v1/me/forceavailability/`, {
+        const retryBase = auth.baseUrl.replace(/\/+$/, '');
+        response = await fetchFn(`${retryBase}/v1/me/forceavailability/`, {
           method: 'PUT',
           headers: buildHeaders(auth),
           body: '',
@@ -236,7 +216,6 @@ export async function resetForcedAvailability(): Promise<PresenceApiResult> {
       });
       if (probed) {
         response = probed;
-        baseUrl = (getCapturedPresenceAuth()?.baseUrl ?? baseUrl).replace(/\/+$/, '');
       }
     }
 
@@ -257,20 +236,6 @@ export async function resetForcedAvailability(): Promise<PresenceApiResult> {
         httpStatus: response.status,
         error: `Reset presence failed with HTTP ${response.status}`,
       };
-    }
-
-    const tabVisible = typeof document !== 'undefined' && document.visibilityState === 'visible';
-    if (tabVisible && auth.endpointId) {
-      await fetchFn(`${baseUrl}/v1/me/reportmyactivity/`, {
-        method: 'POST',
-        headers: buildHeaders(auth),
-        body: JSON.stringify({
-          endpointId: auth.endpointId,
-          isActive: true,
-        }),
-      }).catch(() => {
-        // Supplementary activity ping after releasing forced override
-      });
     }
 
     return {
@@ -313,7 +278,7 @@ export async function publishPresenceNote(
   }
 
   try {
-    let baseUrl = auth.baseUrl.replace(/\/+$/, '');
+    const baseUrl = auth.baseUrl.replace(/\/+$/, '');
     let response = await fetchFn(`${baseUrl}/v1/me/publishnote`, {
       method: 'PUT',
       headers: buildHeaders(auth),
@@ -324,8 +289,8 @@ export async function publishPresenceNote(
       const refreshed = refreshTokenAfterAuthError(auth.token);
       if (refreshed) {
         auth = refreshed;
-        baseUrl = auth.baseUrl.replace(/\/+$/, '');
-        response = await fetchFn(`${baseUrl}/v1/me/publishnote`, {
+        const retryBase = auth.baseUrl.replace(/\/+$/, '');
+        response = await fetchFn(`${retryBase}/v1/me/publishnote`, {
           method: 'PUT',
           headers: buildHeaders(auth),
           body: JSON.stringify(payload),
