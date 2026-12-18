@@ -1,6 +1,6 @@
 {
   "name": "teams-status-pilot",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Fluent-native Microsoft Teams Web presence manager for Violentmonkey - featuring fixed statuses, organic availability simulation, synced working hours, session recovery, and 1-click timed macros.",
   "type": "module",
   "license": "MIT",

@@ -2,6 +2,13 @@
 
 All notable changes to **Teams Status Pilot** are documented in this file.
 
+## [0.2.1](https://github.com/aabaw/teams-status-pilot/compare/v0.2.0...v0.2.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **engine:** prevent idle away flip, remove blob worker csp, and expand panel height ([#10](https://github.com/aabaw/teams-status-pilot/issues/10)) ([527c867](https://github.com/aabaw/teams-status-pilot/commit/527c867b9253ba90631548ab6922cb7516faf464))
+
 ## [0.2.0](https://github.com/aabaw/teams-status-pilot/compare/v0.1.0...v0.2.0) (2026-12-18)
 
 
