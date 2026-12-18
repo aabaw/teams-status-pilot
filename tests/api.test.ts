@@ -354,4 +354,52 @@ describe('presenceClient and multi-source token discovery', () => {
     expect(missingToken.events).toEqual([]);
     expect(missingToken.error).toContain('No Graph token');
   });
+
+  it('uses updated baseUrl when resetForcedAvailability retries with empty JSON body', async () => {
+    const calls: Array<{ url: string; body: string }> = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = String(init?.body ?? '');
+      calls.push({ url, body });
+      if (url.includes('/ups/emea/')) {
+        return new Response('Not Found', { status: 404 });
+      }
+      if (url.includes('/ups/amer/') && body === '') {
+        return new Response('Length Required', { status: 411 });
+      }
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+
+    setCapturedAuthForTests({
+      presence: {
+        token: 'mock-presence-bearer-token-1234567890',
+        baseUrl: 'https://teams.cloud.microsoft/ups/emea',
+        endpointId: null,
+        sessionId: null,
+        clientVersion: null,
+        source: 'storage',
+        capturedAt: Date.now(),
+      },
+      fetchImpl: mockFetch,
+    });
+
+    const res = await resetForcedAvailability();
+    expect(res.ok).toBe(true);
+    expect(calls[calls.length - 1]).toEqual({
+      url: 'https://teams.cloud.microsoft/ups/amer/v1/me/forceavailability/',
+      body: '{}',
+    });
+  });
+
+  it('rejects empty workingHours.daysOfWeek payloads instead of disabling every day', () => {
+    expect(
+      parseWorkHoursPayload({
+        workingHours: {
+          daysOfWeek: [],
+          startTime: '09:00:00',
+          endTime: '18:00:00',
+        },
+      }),
+    ).toBeNull();
+  });
 });

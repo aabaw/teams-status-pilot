@@ -104,4 +104,18 @@ describe('PilotStore', () => {
     clearSessionDiagnostics();
     expect(getSessionDiagnostics().length).toBe(0);
   });
+
+  it('sanitizes NaN timed durations and rejects malformed backup payloads', () => {
+    const store = new PilotStore();
+    const start = 1_700_000_000_000;
+    store.startTimedOverride({
+      status: 'Busy',
+      durationMinutes: Number.NaN,
+      now: start,
+    });
+    expect(store.getState().timedOverride.expiresAt).toBe(start + 30 * 60_000);
+
+    expect(store.importBackupJson('{"simulation":null}').ok).toBe(false);
+    expect(store.importBackupJson('{"schedule":[]}').ok).toBe(false);
+  });
 });

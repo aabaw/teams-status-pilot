@@ -51,17 +51,34 @@ function normalizeOffHoursBehavior(value: unknown, fallback: OffHoursBehavior): 
   return fallback;
 }
 
+const VALID_BASE_MODES: readonly BaseMode[] = ['off', 'fixed', 'simulation'];
+const VALID_MODES: readonly PilotMode[] = ['off', 'fixed', 'simulation', 'timed'];
+const VALID_SOURCES: readonly ScheduleConfig['source'][] = ['disabled', 'teams-sync', 'manual'];
+const VALID_TABS: readonly UiConfig['activeTab'][] = ['status', 'macros', 'schedule', 'settings'];
+const VALID_CORNERS: readonly UiConfig['pillPosition']['corner'][] = [
+  'bottom-right',
+  'bottom-left',
+  'top-right',
+  'top-left',
+];
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
 function isValidStatus(value: unknown): value is PresenceStatus {
   return typeof value === 'string' && PRESENCE_STATUSES.includes(value as PresenceStatus);
 }
 
 function normalizeState(raw: Partial<PilotState> | null | undefined, now = Date.now()): PilotState {
   const defaults = createDefaultState();
-  if (!raw || typeof raw !== 'object') {
+  if (!isPlainObject(raw)) {
     return defaults;
   }
 
-  const rawSim: Partial<SimulationConfig> = raw.simulation ?? {};
+  const rawSim: Partial<SimulationConfig> = isPlainObject(raw.simulation)
+    ? (raw.simulation as Partial<SimulationConfig>)
+    : {};
   const minBreak = clampInt(
     rawSim.minBreakMinutes ?? defaults.simulation.minBreakMinutes,
     1,
@@ -94,22 +111,52 @@ function normalizeState(raw: Partial<PilotState> | null | undefined, now = Date.
         : defaults.simulation.pauseDuringCalls,
   };
 
-  const rawUi: Partial<UiConfig> = raw.ui ?? {};
+  const rawUi: Partial<UiConfig> = isPlainObject(raw.ui) ? (raw.ui as Partial<UiConfig>) : {};
+  const rawPill: Partial<UiConfig['pillPosition']> = isPlainObject(rawUi.pillPosition)
+    ? (rawUi.pillPosition as Partial<UiConfig['pillPosition']>)
+    : {};
+  const pillCorner = VALID_CORNERS.includes(rawPill.corner as UiConfig['pillPosition']['corner'])
+    ? (rawPill.corner as UiConfig['pillPosition']['corner'])
+    : defaults.ui.pillPosition.corner;
   const ui: UiConfig = {
     ...defaults.ui,
     ...rawUi,
+    autoHideOnScreenShare:
+      typeof rawUi.autoHideOnScreenShare === 'boolean'
+        ? rawUi.autoHideOnScreenShare
+        : defaults.ui.autoHideOnScreenShare,
+    toggleShortcut:
+      typeof rawUi.toggleShortcut === 'string' && rawUi.toggleShortcut.trim().length > 0
+        ? rawUi.toggleShortcut.trim()
+        : defaults.ui.toggleShortcut,
     enableMacroShortcuts:
       typeof rawUi.enableMacroShortcuts === 'boolean'
         ? rawUi.enableMacroShortcuts
         : defaults.ui.enableMacroShortcuts,
+    hidden: typeof rawUi.hidden === 'boolean' ? rawUi.hidden : defaults.ui.hidden,
+    minimized: typeof rawUi.minimized === 'boolean' ? rawUi.minimized : defaults.ui.minimized,
+    activeTab: VALID_TABS.includes(rawUi.activeTab as UiConfig['activeTab'])
+      ? (rawUi.activeTab as UiConfig['activeTab'])
+      : defaults.ui.activeTab,
     pillPosition: {
-      ...defaults.ui.pillPosition,
-      ...(rawUi.pillPosition ?? {}),
+      corner: pillCorner,
+      offsetX: clampInt(
+        typeof rawPill.offsetX === 'number' ? rawPill.offsetX : defaults.ui.pillPosition.offsetX,
+        8,
+        2000,
+        defaults.ui.pillPosition.offsetX,
+      ),
+      offsetY: clampInt(
+        typeof rawPill.offsetY === 'number' ? rawPill.offsetY : defaults.ui.pillPosition.offsetY,
+        8,
+        2000,
+        defaults.ui.pillPosition.offsetY,
+      ),
     },
     heartbeatSeconds: clampInt(
       rawUi.heartbeatSeconds ?? defaults.ui.heartbeatSeconds,
-      20,
-      180,
+      60,
+      300,
       defaults.ui.heartbeatSeconds,
     ),
     pinNotesWhenMessaged:
@@ -118,10 +165,25 @@ function normalizeState(raw: Partial<PilotState> | null | undefined, now = Date.
         : defaults.ui.pinNotesWhenMessaged,
   };
 
-  const rawSchedule: Partial<ScheduleConfig> = raw.schedule ?? {};
-  const rawLunch: Partial<LunchConfig> = rawSchedule.lunch ?? {};
+  const rawSchedule: Partial<ScheduleConfig> = isPlainObject(raw.schedule)
+    ? (raw.schedule as Partial<ScheduleConfig>)
+    : {};
+  const rawLunch: Partial<LunchConfig> = isPlainObject(rawSchedule.lunch)
+    ? (rawSchedule.lunch as Partial<LunchConfig>)
+    : {};
+  const rawManualDays: Partial<ScheduleConfig['manualDays']> = isPlainObject(rawSchedule.manualDays)
+    ? (rawSchedule.manualDays as Partial<ScheduleConfig['manualDays']>)
+    : {};
+  const rawSynced: Partial<SyncedWorkHours> = isPlainObject(rawSchedule.synced)
+    ? (rawSchedule.synced as Partial<SyncedWorkHours>)
+    : {};
+  const rawSyncedDays: Partial<SyncedWorkHours['days']> = isPlainObject(rawSynced.days)
+    ? (rawSynced.days as Partial<SyncedWorkHours['days']>)
+    : {};
   const schedule: ScheduleConfig = {
-    source: rawSchedule.source ?? defaults.schedule.source,
+    source: VALID_SOURCES.includes(rawSchedule.source as ScheduleConfig['source'])
+      ? (rawSchedule.source as ScheduleConfig['source'])
+      : defaults.schedule.source,
     offHoursBehavior: normalizeOffHoursBehavior(
       rawSchedule.offHoursBehavior,
       defaults.schedule.offHoursBehavior,
@@ -132,19 +194,29 @@ function normalizeState(raw: Partial<PilotState> | null | undefined, now = Date.
         : defaults.schedule.offHoursNote,
     manualDays: {
       ...defaults.schedule.manualDays,
-      ...(rawSchedule.manualDays ?? {}),
+      ...rawManualDays,
     },
     synced: {
       ...defaults.schedule.synced,
-      ...(rawSchedule.synced ?? {}),
+      ...rawSynced,
       days: {
         ...defaults.schedule.synced.days,
-        ...(rawSchedule.synced?.days ?? {}),
+        ...rawSyncedDays,
       },
     },
     lunch: {
-      ...defaults.schedule.lunch,
-      ...rawLunch,
+      enabled:
+        typeof rawLunch.enabled === 'boolean' ? rawLunch.enabled : defaults.schedule.lunch.enabled,
+      startTime:
+        typeof rawLunch.startTime === 'string'
+          ? rawLunch.startTime
+          : defaults.schedule.lunch.startTime,
+      endTime:
+        typeof rawLunch.endTime === 'string' ? rawLunch.endTime : defaults.schedule.lunch.endTime,
+      status:
+        rawLunch.status === 'Away' || rawLunch.status === 'BeRightBack'
+          ? rawLunch.status
+          : defaults.schedule.lunch.status,
       jitterMinutes: clampInt(
         rawLunch.jitterMinutes ?? defaults.schedule.lunch.jitterMinutes,
         0,
@@ -156,7 +228,9 @@ function normalizeState(raw: Partial<PilotState> | null | undefined, now = Date.
     },
   };
 
-  const rawCal: Partial<CalendarYieldConfig> = raw.calendar ?? {};
+  const rawCal: Partial<CalendarYieldConfig> = isPlainObject(raw.calendar)
+    ? (raw.calendar as Partial<CalendarYieldConfig>)
+    : {};
   const calendar: CalendarYieldConfig = {
     autoYieldInMeetings:
       typeof rawCal.autoYieldInMeetings === 'boolean'
@@ -178,7 +252,9 @@ function normalizeState(raw: Partial<PilotState> | null | undefined, now = Date.
     ),
   };
 
-  const rawGuard: Partial<SessionGuardConfig> = raw.sessionGuard ?? {};
+  const rawGuard: Partial<SessionGuardConfig> = isPlainObject(raw.sessionGuard)
+    ? (raw.sessionGuard as Partial<SessionGuardConfig>)
+    : {};
   const sessionGuard: SessionGuardConfig = {
     ...defaults.sessionGuard,
     ...rawGuard,
@@ -209,14 +285,37 @@ function normalizeState(raw: Partial<PilotState> | null | undefined, now = Date.
         }))
     : defaults.macros;
 
-  const timedOverride = {
-    ...defaults.timedOverride,
-    ...(raw.timedOverride ?? {}),
+  const rawTimed = isPlainObject(raw.timedOverride)
+    ? (raw.timedOverride as Partial<PilotState['timedOverride']>)
+    : {};
+  const timedReturnMode: BaseMode = VALID_BASE_MODES.includes(rawTimed.returnMode as BaseMode)
+    ? (rawTimed.returnMode as BaseMode)
+    : defaults.timedOverride.returnMode;
+  const timedOverride: PilotState['timedOverride'] = {
+    active: typeof rawTimed.active === 'boolean' ? rawTimed.active : defaults.timedOverride.active,
+    status: isValidStatus(rawTimed.status) ? rawTimed.status : defaults.timedOverride.status,
+    startedAt:
+      typeof rawTimed.startedAt === 'number' && Number.isFinite(rawTimed.startedAt)
+        ? rawTimed.startedAt
+        : defaults.timedOverride.startedAt,
+    expiresAt:
+      typeof rawTimed.expiresAt === 'number' && Number.isFinite(rawTimed.expiresAt)
+        ? rawTimed.expiresAt
+        : defaults.timedOverride.expiresAt,
+    returnMode: timedReturnMode,
+    macroId: typeof rawTimed.macroId === 'string' ? rawTimed.macroId : null,
+    note: typeof rawTimed.note === 'string' ? rawTimed.note : '',
   };
 
-  let mode: PilotMode = raw.mode ?? defaults.mode;
+  let mode: PilotMode = VALID_MODES.includes(raw.mode as PilotMode)
+    ? (raw.mode as PilotMode)
+    : defaults.mode;
   if (mode === 'timed') {
-    if (!timedOverride.active || timedOverride.expiresAt <= now) {
+    if (
+      !timedOverride.active ||
+      !Number.isFinite(timedOverride.expiresAt) ||
+      timedOverride.expiresAt <= now
+    ) {
       mode = timedOverride.returnMode;
       timedOverride.active = false;
     }
@@ -350,7 +449,8 @@ export class PilotStore {
     now?: number;
   }): PilotState {
     const now = params.now ?? Date.now();
-    const durationMs = Math.max(1, Math.round(params.durationMinutes)) * 60_000;
+    const safeMinutes = clampInt(params.durationMinutes, 1, 720, 30);
+    const durationMs = safeMinutes * 60_000;
     const returnMode: BaseMode =
       this.state.mode === 'timed' ? this.state.timedOverride.returnMode : this.state.mode;
 
@@ -562,8 +662,8 @@ export class PilotStore {
 
     const hasRecognizedFields =
       Array.isArray(payload.macros) ||
-      typeof payload.simulation === 'object' ||
-      typeof payload.schedule === 'object' ||
+      isPlainObject(payload.simulation) ||
+      isPlainObject(payload.schedule) ||
       typeof payload.mode === 'string';
     if (!hasRecognizedFields) {
       return {
@@ -574,6 +674,32 @@ export class PilotStore {
     }
 
     const incoming = payload as Partial<PilotState>;
+    const incomingSim: Partial<SimulationConfig> = isPlainObject(incoming.simulation)
+      ? (incoming.simulation as Partial<SimulationConfig>)
+      : {};
+    const incomingSchedule: Partial<ScheduleConfig> = isPlainObject(incoming.schedule)
+      ? (incoming.schedule as Partial<ScheduleConfig>)
+      : {};
+    const incomingManualDays: Partial<ScheduleConfig['manualDays']> = isPlainObject(
+      incomingSchedule.manualDays,
+    )
+      ? (incomingSchedule.manualDays as Partial<ScheduleConfig['manualDays']>)
+      : {};
+    const incomingLunch: Partial<LunchConfig> = isPlainObject(incomingSchedule.lunch)
+      ? (incomingSchedule.lunch as Partial<LunchConfig>)
+      : {};
+    const incomingCal: Partial<CalendarYieldConfig> = isPlainObject(incoming.calendar)
+      ? (incoming.calendar as Partial<CalendarYieldConfig>)
+      : {};
+    const incomingGuard: Partial<SessionGuardConfig> = isPlainObject(incoming.sessionGuard)
+      ? (incoming.sessionGuard as Partial<SessionGuardConfig>)
+      : {};
+    const incomingUi: Partial<UiConfig> = isPlainObject(incoming.ui)
+      ? (incoming.ui as Partial<UiConfig>)
+      : {};
+    const incomingPill: Partial<UiConfig['pillPosition']> = isPlainObject(incomingUi.pillPosition)
+      ? (incomingUi.pillPosition as Partial<UiConfig['pillPosition']>)
+      : {};
     const preservedOverride = this.state.serverOverrideActive;
     const merged: Partial<PilotState> = {
       ...this.state,
@@ -581,35 +707,35 @@ export class PilotStore {
       serverOverrideActive: preservedOverride,
       simulation: {
         ...this.state.simulation,
-        ...(incoming.simulation ?? {}),
+        ...incomingSim,
       },
       schedule: {
         ...this.state.schedule,
-        ...(incoming.schedule ?? {}),
+        ...incomingSchedule,
         manualDays: {
           ...this.state.schedule.manualDays,
-          ...(incoming.schedule?.manualDays ?? {}),
+          ...incomingManualDays,
         },
         synced: this.state.schedule.synced,
         lunch: {
           ...this.state.schedule.lunch,
-          ...(incoming.schedule?.lunch ?? {}),
+          ...incomingLunch,
         },
       },
       calendar: {
         ...this.state.calendar,
-        ...(incoming.calendar ?? {}),
+        ...incomingCal,
       },
       sessionGuard: {
         ...this.state.sessionGuard,
-        ...(incoming.sessionGuard ?? {}),
+        ...incomingGuard,
       },
       ui: {
         ...this.state.ui,
-        ...(incoming.ui ?? {}),
+        ...incomingUi,
         pillPosition: {
           ...this.state.ui.pillPosition,
-          ...(incoming.ui?.pillPosition ?? {}),
+          ...incomingPill,
         },
       },
     };

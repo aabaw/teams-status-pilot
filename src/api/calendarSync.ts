@@ -1,5 +1,5 @@
 import type { CalendarBusyState, CalendarEventWindow, CalendarYieldConfig } from '../types';
-import { getCapturedGraphAuth, getNativeFetch } from './interceptor';
+import { getCapturedGraphAuth, getNativeFetch, invalidateCapturedGraphAuth } from './interceptor';
 
 const BUSY_STATE_MAP: Record<string, CalendarBusyState> = {
   free: 'free',
@@ -164,6 +164,9 @@ export async function fetchCalendarViewFromGraph(
       },
     });
     if (!response.ok) {
+      if (response.status === 401) {
+        invalidateCapturedGraphAuth();
+      }
       return {
         events: [],
         error: `Graph calendarView returned HTTP ${response.status}`,

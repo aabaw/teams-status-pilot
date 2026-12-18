@@ -512,4 +512,103 @@ describe('Idle keep-alive helpers', () => {
     expect(importRes.ok).toBe(true);
     expect(getPresenceActivityLog().length).toBe(0);
   });
+
+  it('uses drift-only pushes with hidden-tab Available fallback and error backoff', async () => {
+    let clock = new Date(2026, 11, 18, 10, 0, 0).getTime();
+    let docHidden = false;
+    let shouldFail = false;
+    const pushed: PresenceStatus[] = [];
+
+    const store = new PilotStore();
+    store.updateUi({ heartbeatSeconds: 180 });
+    store.setFixedStatus('Busy', true);
+
+    const engine = new PilotEngine(store, {
+      now: () => clock,
+      hasPresenceToken: () => true,
+      isDocumentHidden: () => docHidden,
+      pushPresence: vi.fn(async (status: PresenceStatus) => {
+        pushed.push(status);
+        if (shouldFail) {
+          return { ok: false, httpStatus: 500, error: 'HTTP 500' };
+        }
+        return { ok: true, httpStatus: 200, error: null };
+      }),
+    });
+
+    // Fixed Busy pushes once, then stays silent for 5 minutes (ticks every 10s to avoid wake gap)
+    await engine.tick(true);
+    expect(pushed).toEqual(['Busy']);
+    for (let i = 0; i < 30; i++) {
+      clock += 10_000;
+      await engine.tick(false);
+    }
+    expect(pushed.length).toBe(1);
+
+    // Observed external drift > 10s later triggers restoring push
+    engine.notifyObservedOwnPresence('Away');
+    await engine.tick(false);
+    expect(pushed).toEqual(['Busy', 'Busy']);
+
+    // Visible Available stays silent across 5 minutes
+    store.setFixedStatus('Available', true);
+    await engine.tick(true);
+    expect(pushed.length).toBe(3);
+    for (let i = 0; i < 30; i++) {
+      clock += 10_000;
+      await engine.tick(false);
+    }
+    expect(pushed.length).toBe(3);
+
+    // Hidden tab triggers fallback push once heartbeatSeconds (180s) elapses
+    docHidden = true;
+    clock += 10_000;
+    await engine.tick(false);
+    expect(pushed.length).toBe(4);
+
+    // Failed push backs off for 30s instead of retrying every 5s
+    shouldFail = true;
+    store.setFixedStatus('DoNotDisturb', true);
+    await engine.tick(true);
+    expect(pushed.length).toBe(5);
+    clock += 10_000;
+    await engine.tick(false);
+    expect(pushed.length).toBe(5);
+    clock += 25_000;
+    await engine.tick(false);
+    expect(pushed.length).toBe(6);
+  });
+
+  it('clears cached calendar meetings when authoritative empty list is set', async () => {
+    const clock = new Date(2026, 11, 18, 10, 30, 0).getTime();
+    const store = new PilotStore();
+    store.updateCalendarYield({ autoYieldInMeetings: true, includeTentative: false });
+    store.setFixedStatus('Busy', true);
+
+    const engine = new PilotEngine(store, {
+      now: () => clock,
+      hasPresenceToken: () => true,
+      pushPresence: vi.fn(async () => ({ ok: true, httpStatus: 200, error: null })),
+      resetPresence: vi.fn(async () => ({ ok: true, httpStatus: 200, error: null })),
+    });
+
+    engine.setCalendarEvents([
+      {
+        id: 'ev-1',
+        subject: 'Standup',
+        startMs: clock - 60_000,
+        endMs: clock + 60_000,
+        showAs: 'busy',
+        isAllDay: false,
+        isCancelled: false,
+      },
+    ]);
+    await engine.tick(true);
+    expect(engine.getTelemetry().inCalendarMeeting).toBe(true);
+
+    engine.setCalendarEvents([]);
+    await engine.tick(false);
+    expect(engine.getTelemetry().inCalendarMeeting).toBe(false);
+    expect(engine.getTelemetry().effectiveStatus).toBe('Busy');
+  });
 });

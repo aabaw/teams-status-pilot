@@ -18,6 +18,7 @@ export interface KeyLikeEvent {
   metaKey: boolean;
   shiftKey: boolean;
   key: string;
+  code?: string;
 }
 
 export function formatCountdown(remainingMs: number): string {
@@ -92,6 +93,14 @@ export function buildPillSummary(
       primary: 'Lunch',
       secondary: meta.shortLabel,
       badgeStatus: telemetry.effectiveStatus,
+    };
+  }
+
+  if (telemetry.inCalendarMeeting) {
+    return {
+      primary: 'In Meeting',
+      secondary: 'Yielded',
+      badgeStatus: 'Busy',
     };
   }
 
@@ -200,7 +209,17 @@ export function matchesShortcut(event: KeyLikeEvent, shortcut: string): boolean 
     return false;
   }
 
-  return event.key.toLowerCase() === expectedKey;
+  if (event.key.toLowerCase() === expectedKey) {
+    return true;
+  }
+  if (event.code) {
+    const codeKey = event.code
+      .replace(/^Digit/, '')
+      .replace(/^Key/, '')
+      .toLowerCase();
+    return codeKey === expectedKey;
+  }
+  return false;
 }
 
 export function computeSnappedPillPosition(params: {

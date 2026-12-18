@@ -79,6 +79,7 @@ async function probeAlternateUpsRegions(
   auth: CapturedPresenceAuth,
   pathSuffix: string,
   init: RequestInit,
+  acceptRouteStatuses: readonly number[] = [],
 ): Promise<Response | null> {
   if (hasConfirmedUpsBaseUrl()) {
     return null;
@@ -98,7 +99,7 @@ async function probeAlternateUpsRegions(
     const candidateBase = `${origin}/ups/${region}`;
     try {
       const res = await fetchFn(`${candidateBase}${pathSuffix}`, init);
-      if (res.ok) {
+      if (res.ok || acceptRouteStatuses.includes(res.status)) {
         setDiscoveredUpsBaseUrl(candidateBase);
         return res;
       }
@@ -130,7 +131,7 @@ export async function pushForcedAvailability(status: PresenceStatus): Promise<Pr
       body,
     });
 
-    if ((response.status === 401 || response.status === 403) && auth.source !== 'fetch') {
+    if (response.status === 401 || response.status === 403) {
       const refreshed = refreshTokenAfterAuthError(auth.token);
       if (refreshed) {
         auth = refreshed;
@@ -190,31 +191,38 @@ export async function resetForcedAvailability(): Promise<PresenceApiResult> {
   const fetchFn = getNativeFetch();
 
   try {
-    const baseUrl = auth.baseUrl.replace(/\/+$/, '');
+    let baseUrl = auth.baseUrl.replace(/\/+$/, '');
     let response = await fetchFn(`${baseUrl}/v1/me/forceavailability/`, {
       method: 'PUT',
       headers: buildHeaders(auth),
       body: '',
     });
 
-    if ((response.status === 401 || response.status === 403) && auth.source !== 'fetch') {
+    if (response.status === 401 || response.status === 403) {
       const refreshed = refreshTokenAfterAuthError(auth.token);
       if (refreshed) {
         auth = refreshed;
-        const retryBase = auth.baseUrl.replace(/\/+$/, '');
-        response = await fetchFn(`${retryBase}/v1/me/forceavailability/`, {
+        baseUrl = auth.baseUrl.replace(/\/+$/, '');
+        response = await fetchFn(`${baseUrl}/v1/me/forceavailability/`, {
           method: 'PUT',
           headers: buildHeaders(auth),
           body: '',
         });
       }
     } else if (response.status === 404) {
-      const probed = await probeAlternateUpsRegions(fetchFn, auth, '/v1/me/forceavailability/', {
-        method: 'PUT',
-        headers: buildHeaders(auth),
-        body: '',
-      });
+      const probed = await probeAlternateUpsRegions(
+        fetchFn,
+        auth,
+        '/v1/me/forceavailability/',
+        {
+          method: 'PUT',
+          headers: buildHeaders(auth),
+          body: '',
+        },
+        [400, 411, 415],
+      );
       if (probed) {
+        baseUrl = (getCapturedPresenceAuth()?.baseUrl ?? baseUrl).replace(/\/+$/, '');
         response = probed;
       }
     }
@@ -278,23 +286,32 @@ export async function publishPresenceNote(
   }
 
   try {
-    const baseUrl = auth.baseUrl.replace(/\/+$/, '');
+    let baseUrl = auth.baseUrl.replace(/\/+$/, '');
     let response = await fetchFn(`${baseUrl}/v1/me/publishnote`, {
       method: 'PUT',
       headers: buildHeaders(auth),
       body: JSON.stringify(payload),
     });
 
-    if ((response.status === 401 || response.status === 403) && auth.source !== 'fetch') {
+    if (response.status === 401 || response.status === 403) {
       const refreshed = refreshTokenAfterAuthError(auth.token);
       if (refreshed) {
         auth = refreshed;
-        const retryBase = auth.baseUrl.replace(/\/+$/, '');
-        response = await fetchFn(`${retryBase}/v1/me/publishnote`, {
+        baseUrl = auth.baseUrl.replace(/\/+$/, '');
+        response = await fetchFn(`${baseUrl}/v1/me/publishnote`, {
           method: 'PUT',
           headers: buildHeaders(auth),
           body: JSON.stringify(payload),
         });
+      }
+    } else if (response.status === 404) {
+      const probed = await probeAlternateUpsRegions(fetchFn, auth, '/v1/me/publishnote', {
+        method: 'PUT',
+        headers: buildHeaders(auth),
+        body: JSON.stringify(payload),
+      });
+      if (probed) {
+        response = probed;
       }
     }
 
