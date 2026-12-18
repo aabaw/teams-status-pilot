@@ -10,6 +10,8 @@ permissions:
   contents: write
   issues: write
   pull-requests: write
+  id-token: write
+  attestations: write
 
 env:
   LEFTHOOK: "0"
@@ -57,6 +59,14 @@ jobs:
       - name: Build production userscript bundle
         if: ${{ steps.release.outputs.release_created == 'true' }}
         run: pnpm run build
+
+      - name: Generate build provenance attestations
+        if: ${{ steps.release.outputs.release_created == 'true' }}
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            dist/teams-status-pilot.user.js
+            dist/teams-status-pilot.meta.js
 
       - name: Attach userscript assets to GitHub Release
         if: ${{ steps.release.outputs.release_created == 'true' }}
