@@ -2,6 +2,13 @@
 
 All notable changes to **Teams Status Pilot** are documented in this file.
 
+## [0.2.2](https://github.com/aabaw/teams-status-pilot/compare/v0.2.1...v0.2.2) (2026-12-18)
+
+
+### Bug Fixes
+
+* **ui:** collapse open panel on outside click and Escape key ([#12](https://github.com/aabaw/teams-status-pilot/issues/12)) ([01de3cc](https://github.com/aabaw/teams-status-pilot/commit/01de3cc4e5cb3ac8598da3065fc6891fac62de32))
+
 ## [0.2.1](https://github.com/aabaw/teams-status-pilot/compare/v0.2.0...v0.2.1) (2026-12-18)
 
 
