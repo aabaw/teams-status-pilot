@@ -2,6 +2,15 @@
 
 All notable changes to **Teams Status Pilot** are documented in this file.
 
+## [1.0.0](https://github.com/aabaw/teams-status-pilot/compare/v0.2.2...v1.0.0) (2026-12-18)
+
+
+### Features
+
+* **engine:** add calendar auto-yield, wake recovery, scheduled notes, and backup store ([#14](https://github.com/aabaw/teams-status-pilot/issues/14)) ([ef75ed4](https://github.com/aabaw/teams-status-pilot/commit/ef75ed4943698f035c74b280111889b2d1a98de5))
+* **release:** add build provenance attestations and v1.0.0 documentation ([#17](https://github.com/aabaw/teams-status-pilot/issues/17)) ([ad65d8a](https://github.com/aabaw/teams-status-pilot/commit/ad65d8a9e5d9266a293b670259f0b3b2785952bc))
+* **ui:** add pill quick menu, 60m sim meter, macro shortcuts, backup UI, and DOM tests ([#16](https://github.com/aabaw/teams-status-pilot/issues/16)) ([8fc05aa](https://github.com/aabaw/teams-status-pilot/commit/8fc05aa2670d5d5c779c99b1dd0aca4cab8718c2))
+
 ## [0.2.2](https://github.com/aabaw/teams-status-pilot/compare/v0.2.1...v0.2.2) (2026-12-18)
 
 
