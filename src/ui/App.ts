@@ -1,7 +1,14 @@
+import { fetchCalendarViewFromGraph } from '../api/calendarSync';
 import { fetchWorkHoursFromGraph } from '../api/workHoursSync';
 import type { PilotEngine } from '../engine/stateMachine';
 import { gmCopyText, gmRegisterMenu } from '../storage/gmBridge';
-import { clearSessionDiagnostics, getSessionDiagnostics, type PilotStore } from '../storage/store';
+import {
+  clearPresenceActivityLog,
+  clearSessionDiagnostics,
+  getPresenceActivityLog,
+  getSessionDiagnostics,
+  type PilotStore,
+} from '../storage/store';
 import {
   type BaseMode,
   type CornerAnchor,
@@ -40,6 +47,17 @@ const DAY_LABELS: readonly { day: DayOfWeek; short: string }[] = [
   { day: 0, short: 'Sun' },
 ];
 
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) {
+    return false;
+  }
+  const tag = target.tagName.toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+    return true;
+  }
+  return (target as HTMLElement).isContentEditable;
+}
+
 export class PilotWidget {
   private readonly store: PilotStore;
   private readonly engine: PilotEngine;
@@ -52,6 +70,7 @@ export class PilotWidget {
   private pillPrimaryEl: HTMLSpanElement | null = null;
   private pillSecondaryEl: HTMLSpanElement | null = null;
   private pillTokenDot: HTMLSpanElement | null = null;
+  private quickMenuEl: HTMLDivElement | null = null;
   private panelEl: HTMLDivElement | null = null;
   private headerIconSlot: HTMLSpanElement | null = null;
   private headerBadgeEl: HTMLSpanElement | null = null;
@@ -71,6 +90,8 @@ export class PilotWidget {
   private quickOverrideNote = '';
   private editingMacroId: string | null = null;
   private statusFeedback: string | null = null;
+  private activityLogExpanded = false;
+  private backupInputEl: HTMLInputElement | null = null;
 
   constructor(store: PilotStore, engine: PilotEngine) {
     this.store = store;
@@ -129,9 +150,18 @@ export class PilotWidget {
     const existing = document.getElementById(HOST_ID);
     existing?.remove();
 
-    const host = document.createElement('div');
+    const host = document.createElement('div') as HTMLDivElement & {
+      shadowRoot?: ShadowRoot;
+    };
     host.id = HOST_ID;
-    const shadow = host.attachShadow({ mode: 'open' });
+    let shadow: ShadowRoot;
+    if (typeof host.attachShadow === 'function') {
+      shadow = host.attachShadow({ mode: 'open' });
+    } else {
+      const fallbackShadow = document.createElement('div') as unknown as ShadowRoot;
+      host.shadowRoot = fallbackShadow;
+      shadow = fallbackShadow;
+    }
 
     const styleEl = document.createElement('style');
     styleEl.textContent = PILOT_STYLES;
@@ -142,10 +172,11 @@ export class PilotWidget {
 
     const panel = this.createPanelElement();
     const pill = this.createPillElement();
+    const quickMenu = this.createQuickMenuElement();
 
     anchor.appendChild(panel);
     anchor.appendChild(pill);
-    shadow.appendChild(anchor);
+    shadow.append(anchor, quickMenu);
     document.body.appendChild(host);
 
     this.hostEl = host;
@@ -153,6 +184,7 @@ export class PilotWidget {
     this.anchorEl = anchor;
     this.panelEl = panel;
     this.pillBtn = pill;
+    this.quickMenuEl = quickMenu;
 
     this.detachTheme = attachTeamsThemeSync(host);
     this.refreshAll(true);
@@ -162,7 +194,7 @@ export class PilotWidget {
     const pill = document.createElement('button');
     pill.type = 'button';
     pill.className = 'tsp-pill';
-    pill.title = 'Teams Status Pilot - click to open, drag to move';
+    pill.title = 'Teams Status Pilot - click to open, right-click for quick menu, drag to move';
 
     const iconSlot = document.createElement('span');
     iconSlot.className = 'tsp-pill-icon';
@@ -188,7 +220,121 @@ export class PilotWidget {
     this.pillTokenDot = tokenDot;
 
     this.attachPillDragAndClick(pill);
+    pill.addEventListener('contextmenu', (ev: MouseEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      this.openQuickMenu(ev.clientX, ev.clientY);
+    });
     return pill;
+  }
+
+  private createQuickMenuElement(): HTMLDivElement {
+    const menu = document.createElement('div');
+    menu.className = 'tsp-quick-menu';
+    menu.hidden = true;
+    return menu;
+  }
+
+  private hideQuickMenu(): void {
+    if (this.quickMenuEl) {
+      this.quickMenuEl.hidden = true;
+    }
+  }
+
+  private openQuickMenu(clientX: number, clientY: number): void {
+    if (!this.quickMenuEl) {
+      return;
+    }
+    const state = this.store.getState();
+    const menu = this.quickMenuEl;
+    menu.replaceChildren();
+
+    const addItem = (
+      label: string,
+      onClick: () => void,
+      kbdText?: string,
+      statusBadge?: PresenceStatus | null,
+    ): void => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tsp-menu-item';
+      const left = document.createElement('span');
+      left.style.display = 'inline-flex';
+      left.style.alignItems = 'center';
+      left.style.gap = '6px';
+      if (statusBadge !== undefined) {
+        left.appendChild(createPresenceBadgeSvg(statusBadge, 12));
+      }
+      const txt = document.createElement('span');
+      txt.textContent = label;
+      left.appendChild(txt);
+      btn.appendChild(left);
+      if (kbdText) {
+        const kbd = document.createElement('span');
+        kbd.className = 'tsp-kbd';
+        kbd.textContent = kbdText;
+        btn.appendChild(kbd);
+      }
+      btn.addEventListener('click', () => {
+        this.hideQuickMenu();
+        onClick();
+      });
+      menu.appendChild(btn);
+    };
+
+    const addSep = (): void => {
+      const sep = document.createElement('div');
+      sep.className = 'tsp-menu-sep';
+      menu.appendChild(sep);
+    };
+
+    addItem(
+      state.pilotEnabled ? 'Pause Pilot (Native)' : 'Resume Pilot',
+      () => this.store.setPilotEnabled(!state.pilotEnabled),
+      undefined,
+      null,
+    );
+    addItem(
+      'Fixed Available',
+      () => this.store.setFixedStatus('Available', true),
+      undefined,
+      'Available',
+    );
+    addItem('Human Sim', () => this.store.setMode('simulation'), undefined, 'Available');
+
+    const topMacros = state.macros.slice(0, 4);
+    if (topMacros.length > 0) {
+      addSep();
+      for (const macro of topMacros) {
+        addItem(macro.label, () => this.runMacro(macro), macro.shortcut || undefined, macro.status);
+      }
+    }
+
+    addSep();
+    addItem('Open Panel', () => {
+      this.store.updateUi({ minimized: false });
+    });
+
+    const menuW = 216;
+    const menuH = 260;
+    const left = Math.min(window.innerWidth - menuW - 8, Math.max(8, clientX - menuW + 12));
+    const top = Math.min(window.innerHeight - menuH - 8, Math.max(8, clientY - 12));
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    menu.hidden = false;
+  }
+
+  private runMacro(macro: StatusMacro): void {
+    if (macro.durationMinutes > 0) {
+      this.store.startTimedOverride({
+        status: macro.status,
+        durationMinutes: macro.durationMinutes,
+        note: macro.note,
+        macroId: macro.id,
+      });
+      return;
+    }
+    this.store.setFixedStatus(macro.status, true, macro.note);
   }
 
   private attachPillDragAndClick(pill: HTMLButtonElement): void {
@@ -203,6 +349,7 @@ export class PilotWidget {
       if (ev.button !== 0 || !this.anchorEl) {
         return;
       }
+      this.hideQuickMenu();
       dragging = true;
       moved = false;
       startX = ev.clientX;
@@ -293,6 +440,7 @@ export class PilotWidget {
     cloakBtn.title = 'Hide widget (restore via shortcut or Violentmonkey menu)';
     cloakBtn.appendChild(createUiIconSvg('eyeOff'));
     cloakBtn.addEventListener('click', () => {
+      this.hideQuickMenu();
       this.store.updateUi({ hidden: true, minimized: true });
     });
 
@@ -362,7 +510,9 @@ export class PilotWidget {
 
   private computeStructureSignature(state: PilotState): string {
     const macroSig = state.macros
-      .map((m) => `${m.id}:${m.label}:${m.status}:${m.durationMinutes}:${m.note}`)
+      .map(
+        (m) => `${m.id}:${m.label}:${m.status}:${m.durationMinutes}:${m.note}:${m.shortcut ?? ''}`,
+      )
       .join('|');
     const daySig = DAY_LABELS.map(({ day }) => {
       const d = state.schedule.manualDays[day];
@@ -383,6 +533,7 @@ export class PilotWidget {
       lunch.endTime,
       lunch.status,
       lunch.jitterMinutes,
+      lunch.note ?? '',
     ].join(':');
 
     return [
@@ -391,6 +542,7 @@ export class PilotWidget {
       state.ui.pillPosition.corner,
       state.ui.autoHideOnScreenShare ? 1 : 0,
       state.ui.pinNotesWhenMessaged ? 1 : 0,
+      state.ui.enableMacroShortcuts ? 1 : 0,
       state.ui.toggleShortcut,
       state.ui.heartbeatSeconds,
       state.pilotEnabled ? 'on' : 'off',
@@ -401,15 +553,21 @@ export class PilotWidget {
       state.timedOverride.active ? state.timedOverride.startedAt : 0,
       state.schedule.source,
       state.schedule.offHoursBehavior,
+      state.schedule.offHoursNote,
       state.schedule.synced.lastSyncedAt ?? 0,
       lunchSig,
       daySig,
       macroSig,
+      state.calendar.autoYieldInMeetings ? 1 : 0,
+      state.calendar.includeTentative ? 1 : 0,
+      state.calendar.includeAllDayBusy ? 1 : 0,
+      state.calendar.pollMinutes,
       state.sessionGuard.autoRecoverSession ? 1 : 0,
       state.sessionGuard.captureDiagnostics ? 1 : 0,
       state.sessionGuard.preferredAccountHint,
       this.editingMacroId ?? '',
       this.statusFeedback ?? '',
+      this.activityLogExpanded ? 'log-open' : 'log-closed',
     ].join('::');
   }
 
@@ -455,7 +613,11 @@ export class PilotWidget {
 
     const shouldCloak =
       state.ui.hidden || (state.ui.autoHideOnScreenShare && telemetry.screenSharing);
-    this.hostEl.classList.toggle('tsp-cloaked', shouldCloak);
+    if (this.hostEl.classList?.toggle) {
+      this.hostEl.classList.toggle('tsp-cloaked', shouldCloak);
+    } else {
+      this.hostEl.className = shouldCloak ? 'tsp-cloaked' : '';
+    }
 
     const summary = buildPillSummary(state, telemetry, now);
 
@@ -543,6 +705,12 @@ export class PilotWidget {
       } else {
         this.bannerEl.textContent = 'Outside working hours - released to native Teams.';
       }
+      return;
+    }
+
+    if (telemetry.inCalendarMeeting) {
+      this.bannerEl.hidden = false;
+      this.bannerEl.textContent = `Calendar yield: ${telemetry.calendarMeetingSubject ?? 'Meeting'}`;
       return;
     }
 
@@ -684,6 +852,26 @@ export class PilotWidget {
     const card = document.createElement('div');
     card.className = 'tsp-card';
 
+    const meter = this.engine.getSimulationMeter();
+    const meterHdr = document.createElement('div');
+    meterHdr.className = 'tsp-row';
+    const meterLbl = document.createElement('span');
+    meterLbl.className = 'tsp-row-hint';
+    meterLbl.textContent = '60m Rolling Meter';
+    const meterVal = document.createElement('span');
+    meterVal.className = 'tsp-row-hint';
+    meterVal.textContent = `${meter.rollingPercent}% Avail (target ${meter.targetPercent}%)`;
+    meterHdr.append(meterLbl, meterVal);
+
+    const meterBar = document.createElement('div');
+    meterBar.className = 'tsp-meter-bar';
+    for (const bucket of meter.buckets) {
+      const seg = document.createElement('span');
+      seg.className = 'tsp-meter-seg';
+      seg.dataset.state = bucket;
+      meterBar.appendChild(seg);
+    }
+
     const pct = state.simulation.availablePercent;
     const availMins = Math.round((pct / 100) * 60);
     const awayMins = 60 - availMins;
@@ -766,7 +954,7 @@ export class PilotWidget {
       (checked) => this.store.updateSimulation({ pauseDuringCalls: checked }),
     );
 
-    card.append(sliderLabel, slider, breakRow, yieldCheck, callCheck);
+    card.append(meterHdr, meterBar, sliderLabel, slider, breakRow, yieldCheck, callCheck);
     return card;
   }
 
@@ -905,6 +1093,14 @@ export class PilotWidget {
         macro.note ? ` - "${macro.note}"` : ''
       }`;
       textCol.append(title, sub);
+      if (macro.shortcut) {
+        const kbd = document.createElement('span');
+        kbd.className = 'tsp-kbd';
+        kbd.style.alignSelf = 'flex-start';
+        kbd.style.marginTop = '3px';
+        kbd.textContent = macro.shortcut;
+        textCol.appendChild(kbd);
+      }
       left.appendChild(textCol);
 
       const actions = document.createElement('div');
@@ -936,16 +1132,7 @@ export class PilotWidget {
       runTxt.textContent = 'Run';
       runBtn.appendChild(runTxt);
       runBtn.addEventListener('click', () => {
-        if (macro.durationMinutes > 0) {
-          this.store.startTimedOverride({
-            status: macro.status,
-            durationMinutes: macro.durationMinutes,
-            note: macro.note,
-            macroId: macro.id,
-          });
-          return;
-        }
-        this.store.setFixedStatus(macro.status, true, macro.note);
+        this.runMacro(macro);
       });
 
       actions.append(editBtn, delBtn, runBtn);
@@ -996,6 +1183,13 @@ export class PilotWidget {
     noteInput.placeholder = 'Optional Teams status note';
     noteInput.value = existing?.note ?? '';
 
+    const shortcutInput = document.createElement('input');
+    shortcutInput.type = 'text';
+    shortcutInput.dataset.role = 'shortcut-input';
+    shortcutInput.className = 'tsp-input';
+    shortcutInput.placeholder = 'Optional shortcut (e.g. Alt+Shift+1)';
+    shortcutInput.value = existing?.shortcut ?? '';
+
     const saveRow = document.createElement('div');
     saveRow.className = 'tsp-row';
     const hint = document.createElement('span');
@@ -1009,19 +1203,22 @@ export class PilotWidget {
     saveBtn.addEventListener('click', () => {
       const label = nameInput.value.trim() || 'Custom Macro';
       const id = existing?.id ?? `macro-${Date.now()}`;
+      const rawShortcut = shortcutInput.value.trim();
+      const shortcut = rawShortcut ? normalizeShortcutString(rawShortcut) : '';
       this.store.upsertMacro({
         id,
         label,
         status: statusSelect.value as PresenceStatus,
         durationMinutes: Math.max(0, Number.parseInt(durInput.value, 10) || 0),
         note: noteInput.value.trim(),
+        shortcut,
       });
       this.editingMacroId = null;
       this.refreshAll(true);
     });
 
     saveRow.append(hint, saveBtn);
-    card.append(nameInput, midRow, noteInput, saveRow);
+    card.append(nameInput, midRow, noteInput, shortcutInput, saveRow);
     return card;
   }
 
@@ -1090,8 +1287,17 @@ export class PilotWidget {
         });
       });
 
+      const offNoteInput = document.createElement('input');
+      offNoteInput.type = 'text';
+      offNoteInput.className = 'tsp-input';
+      offNoteInput.placeholder = 'Optional off-hours status note';
+      offNoteInput.value = state.schedule.offHoursNote;
+      offNoteInput.addEventListener('change', () => {
+        this.store.updateSchedule({ offHoursNote: offNoteInput.value.trim() });
+      });
+
       offRow.append(offText, offSelect);
-      offCard.appendChild(offRow);
+      offCard.append(offRow, offNoteInput);
       container.appendChild(offCard);
     }
 
@@ -1273,6 +1479,12 @@ export class PilotWidget {
       jInput.max = '30';
       jInput.value = String(lunch.jitterMinutes);
 
+      const noteIn = document.createElement('input');
+      noteIn.type = 'text';
+      noteIn.className = 'tsp-input';
+      noteIn.placeholder = 'Optional lunch note (auto-expires)';
+      noteIn.value = lunch.note ?? '';
+
       const saveLunch = (): void => {
         this.store.updateSchedule({
           lunch: {
@@ -1281,6 +1493,7 @@ export class PilotWidget {
             endTime: endIn.value || '13:30',
             status: statusSel.value as 'Away' | 'BeRightBack',
             jitterMinutes: Number.parseInt(jInput.value, 10) || 0,
+            note: noteIn.value.trim(),
           },
         });
       };
@@ -1289,10 +1502,11 @@ export class PilotWidget {
       endIn.addEventListener('change', saveLunch);
       statusSel.addEventListener('change', saveLunch);
       jInput.addEventListener('change', saveLunch);
+      noteIn.addEventListener('change', saveLunch);
 
       timeRow.append(startIn, dash, endIn, statusSel);
       jitterRow.append(jText, jInput);
-      card.append(timeRow, jitterRow);
+      card.append(timeRow, jitterRow, noteIn);
     }
 
     return card;
@@ -1307,6 +1521,13 @@ export class PilotWidget {
       'Cloak widget immediately while sharing tab, window, or screen',
       state.ui.autoHideOnScreenShare,
       (checked) => this.store.updateUi({ autoHideOnScreenShare: checked }),
+    );
+
+    const macroShortcutsRow = this.createCheckboxRow(
+      'Enable macro shortcuts',
+      'Allow optional per-macro hotkeys outside text inputs',
+      state.ui.enableMacroShortcuts,
+      (checked) => this.store.updateUi({ enableMacroShortcuts: checked }),
     );
 
     const hotkeyRow = document.createElement('div');
@@ -1364,8 +1585,50 @@ export class PilotWidget {
       (checked) => this.store.updateUi({ pinNotesWhenMessaged: checked }),
     );
 
-    cloakCard.append(autoHideRow, pinNotesRow, hotkeyRow, cornerRow);
+    cloakCard.append(autoHideRow, pinNotesRow, macroShortcutsRow, hotkeyRow, cornerRow);
     container.appendChild(cloakCard);
+
+    const calCard = document.createElement('div');
+    calCard.className = 'tsp-card';
+
+    const calRow = this.createCheckboxRow(
+      'Calendar free/busy auto-yield',
+      'Release to native Teams during scheduled busy meetings',
+      state.calendar.autoYieldInMeetings,
+      (checked) => this.store.updateCalendarYield({ autoYieldInMeetings: checked }),
+    );
+
+    const calTentativeRow = this.createCheckboxRow(
+      'Include tentative holds',
+      'Also yield during tentative calendar blocks',
+      state.calendar.includeTentative,
+      (checked) => this.store.updateCalendarYield({ includeTentative: checked }),
+    );
+
+    const calActions = document.createElement('div');
+    calActions.className = 'tsp-row';
+    const calHint = document.createElement('span');
+    calHint.className = 'tsp-row-hint';
+    calHint.textContent = `Poll every ${state.calendar.pollMinutes}m`;
+    const calBtn = document.createElement('button');
+    calBtn.type = 'button';
+    calBtn.className = 'tsp-chip';
+    calBtn.textContent = 'Check Now';
+    calBtn.addEventListener('click', () => {
+      void fetchCalendarViewFromGraph().then((res) => {
+        if (res.error) {
+          this.statusFeedback = res.error;
+          this.refreshAll(true);
+          return;
+        }
+        this.engine.notifyCalendarPayload({ value: res.events });
+        this.statusFeedback = `Checked ${res.events.length} calendar event(s).`;
+        this.refreshAll(true);
+      });
+    });
+    calActions.append(calHint, calBtn);
+    calCard.append(calRow, calTentativeRow, calActions);
+    container.appendChild(calCard);
 
     const sessionCard = document.createElement('div');
     sessionCard.className = 'tsp-card';
@@ -1425,6 +1688,8 @@ export class PilotWidget {
     sessionCard.append(recoverRow, hintInput, diagCheck, diagActions);
     container.appendChild(sessionCard);
 
+    container.appendChild(this.buildBackupAndActivityCard());
+
     const footerRow = document.createElement('div');
     footerRow.className = 'tsp-row';
     const hbLbl = document.createElement('span');
@@ -1452,6 +1717,130 @@ export class PilotWidget {
 
     footerRow.append(hbLbl, hbIn, resetBtn);
     container.appendChild(footerRow);
+  }
+
+  private buildBackupAndActivityCard(): HTMLElement {
+    const card = document.createElement('div');
+    card.className = 'tsp-card';
+
+    const backupRow = document.createElement('div');
+    backupRow.className = 'tsp-row';
+    const backupLbl = document.createElement('span');
+    backupLbl.className = 'tsp-row-title';
+    backupLbl.textContent = 'Backup & Restore';
+
+    const exportBtn = document.createElement('button');
+    exportBtn.type = 'button';
+    exportBtn.className = 'tsp-chip';
+    exportBtn.textContent = 'Export JSON';
+    exportBtn.addEventListener('click', () => {
+      const json = this.store.exportBackupJson();
+      this.downloadJsonFile('teams-status-pilot-backup.json', json);
+      this.statusFeedback = 'Exported backup JSON.';
+      this.refreshAll(true);
+    });
+
+    const importBtn = document.createElement('button');
+    importBtn.type = 'button';
+    importBtn.className = 'tsp-chip';
+    importBtn.textContent = 'Import JSON';
+
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.accept = 'application/json,.json';
+    fileInput.hidden = true;
+    fileInput.addEventListener('change', () => {
+      const file = fileInput.files?.[0];
+      if (!file) {
+        return;
+      }
+      void file.text().then((raw) => {
+        const res = this.store.importBackupJson(raw, 'all');
+        this.statusFeedback = res.ok
+          ? `Imported backup (${res.macroCount} macros).`
+          : (res.error ?? 'Import failed.');
+        this.refreshAll(true);
+      });
+    });
+    this.backupInputEl = fileInput;
+    importBtn.addEventListener('click', () => {
+      this.backupInputEl?.click();
+    });
+
+    backupRow.append(backupLbl, exportBtn, importBtn, fileInput);
+    card.appendChild(backupRow);
+
+    const entries = getPresenceActivityLog().slice().reverse().slice(0, 10);
+    const logToggleRow = document.createElement('div');
+    logToggleRow.className = 'tsp-row';
+    const logTitle = document.createElement('span');
+    logTitle.className = 'tsp-row-hint';
+    logTitle.textContent = `Recent activity (${entries.length})`;
+
+    const logBtn = document.createElement('button');
+    logBtn.type = 'button';
+    logBtn.className = 'tsp-chip';
+    logBtn.textContent = this.activityLogExpanded ? 'Hide' : 'Show';
+    logBtn.addEventListener('click', () => {
+      this.activityLogExpanded = !this.activityLogExpanded;
+      this.refreshAll(true);
+    });
+    logToggleRow.append(logTitle, logBtn);
+    card.appendChild(logToggleRow);
+
+    if (this.activityLogExpanded) {
+      const list = document.createElement('div');
+      list.className = 'tsp-log-list';
+      if (entries.length === 0) {
+        const empty = document.createElement('span');
+        empty.className = 'tsp-row-hint';
+        empty.textContent = 'No presence transitions recorded yet.';
+        list.appendChild(empty);
+      } else {
+        for (const item of entries) {
+          const row = document.createElement('div');
+          row.className = 'tsp-log-item';
+          const sum = document.createElement('span');
+          sum.textContent = item.summary;
+          const ts = document.createElement('span');
+          ts.className = 'tsp-log-time';
+          const d = new Date(item.timestamp);
+          ts.textContent = `${String(d.getHours()).padStart(2, '0')}:${String(
+            d.getMinutes(),
+          ).padStart(2, '0')}`;
+          row.append(sum, ts);
+          list.appendChild(row);
+        }
+      }
+      const clearLogBtn = document.createElement('button');
+      clearLogBtn.type = 'button';
+      clearLogBtn.className = 'tsp-chip';
+      clearLogBtn.style.alignSelf = 'flex-end';
+      clearLogBtn.textContent = 'Clear Activity';
+      clearLogBtn.addEventListener('click', () => {
+        clearPresenceActivityLog();
+        this.refreshAll(true);
+      });
+      card.append(list, clearLogBtn);
+    }
+
+    return card;
+  }
+
+  private downloadJsonFile(filename: string, content: string): void {
+    if (typeof Blob === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      gmCopyText(content);
+      return;
+    }
+    const blob = new Blob([content], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   private createCheckboxRow(
@@ -1527,7 +1916,8 @@ export class PilotWidget {
         }
         return;
       }
-      const current = this.store.getState().ui;
+      const state = this.store.getState();
+      const current = state.ui;
       if (
         event.key === 'Escape' &&
         !event.altKey &&
@@ -1535,6 +1925,12 @@ export class PilotWidget {
         !event.metaKey &&
         !event.shiftKey
       ) {
+        if (this.quickMenuEl && !this.quickMenuEl.hidden) {
+          this.hideQuickMenu();
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
         if (!current.minimized && !current.hidden) {
           if (activeInShadow) {
             event.preventDefault();
@@ -1544,12 +1940,24 @@ export class PilotWidget {
         }
         return;
       }
-      if (!matchesShortcut(event, current.toggleShortcut)) {
+
+      if (matchesShortcut(event, current.toggleShortcut)) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.store.updateUi({ hidden: !current.hidden });
         return;
       }
-      event.preventDefault();
-      event.stopPropagation();
-      this.store.updateUi({ hidden: !current.hidden });
+
+      if (current.enableMacroShortcuts && !isEditableTarget(event.target) && !activeInShadow) {
+        for (const macro of state.macros) {
+          if (macro.shortcut && matchesShortcut(event, macro.shortcut)) {
+            event.preventDefault();
+            event.stopPropagation();
+            this.runMacro(macro);
+            return;
+          }
+        }
+      }
     };
     window.addEventListener('keydown', onKeyDown, true);
     this.detachShortcut = () => {
@@ -1569,11 +1977,13 @@ export class PilotWidget {
         hidden: ui.hidden,
       });
       if (shouldMinimize) {
+        this.hideQuickMenu();
         this.minimizePanel();
       }
     };
 
     const onWindowBlur = (): void => {
+      this.hideQuickMenu();
       const ui = this.store.getState().ui;
       if (ui.minimized || ui.hidden) {
         return;

@@ -468,4 +468,107 @@ export const PILOT_STYLES = `
   height: 14px;
   cursor: pointer;
 }
+
+.tsp-quick-menu {
+  position: fixed;
+  min-width: 204px;
+  padding: 5px;
+  border-radius: var(--tsp-radius-md);
+  background: var(--tsp-bg-1, #ffffff);
+  color: var(--tsp-fg-1, #242424);
+  border: 1px solid var(--tsp-stroke-1, #d1d1d1);
+  box-shadow: var(--tsp-shadow);
+  z-index: 2147483050;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tsp-quick-menu[hidden] {
+  display: none !important;
+}
+
+.tsp-menu-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--tsp-fg-1, #242424);
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.tsp-menu-item:hover {
+  background: var(--tsp-bg-hover, #f0f0f0);
+}
+
+.tsp-menu-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--tsp-stroke-2, #e0e0e0);
+}
+
+.tsp-kbd {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--tsp-stroke-1, #d1d1d1);
+  background: var(--tsp-bg-3, #f5f5f5);
+  color: var(--tsp-fg-2, #616161);
+  font-family: var(--tsp-font);
+  white-space: nowrap;
+}
+
+.tsp-meter-bar {
+  display: grid;
+  grid-template-columns: repeat(60, minmax(0, 1fr));
+  gap: 1px;
+  height: 10px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--tsp-bg-3, #f5f5f5);
+  padding: 1px;
+  border: 1px solid var(--tsp-stroke-2, #e0e0e0);
+}
+
+.tsp-meter-seg[data-state="Available"] {
+  background: #13a10e;
+}
+
+.tsp-meter-seg[data-state="Away"] {
+  background: #eaa300;
+}
+
+.tsp-meter-seg[data-state="untracked"] {
+  background: transparent;
+}
+
+.tsp-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.tsp-log-item {
+  font-size: 11px;
+  color: var(--tsp-fg-2, #616161);
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tsp-log-time {
+  font-variant-numeric: tabular-nums;
+  color: var(--tsp-fg-3, #707070);
+  flex-shrink: 0;
+}
 `;

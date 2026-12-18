@@ -37,6 +37,9 @@ function bootstrap(): void {
     onAuthFailure: (url, status) => {
       notifyHttpAuthFailure(url, status);
     },
+    onCalendarEvents: (_url, payload) => {
+      engine.notifyCalendarPayload(payload);
+    },
     onWorkHoursPayload: (url, payload) => {
       const parsed = parseWorkHoursPayload(payload, url);
       if (parsed) {
