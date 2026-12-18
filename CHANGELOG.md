@@ -2,6 +2,13 @@
 
 All notable changes to **Teams Status Pilot** are documented in this file.
 
+## [1.0.1](https://github.com/aabaw/teams-status-pilot/compare/v1.0.0...v1.0.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* make quick menu clickable, switch to drift-only presence, and ha… ([#2](https://github.com/aabaw/teams-status-pilot/issues/2)) ([0d92dc7](https://github.com/aabaw/teams-status-pilot/commit/0d92dc7185530039fde7396774dd3c418be297fc))
+
 ## [1.0.0](https://github.com/aabaw/teams-status-pilot/compare/v1.0.0...v1.0.0) (2026-12-18)
 
 
