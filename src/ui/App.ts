@@ -786,8 +786,9 @@ export class PilotWidget {
     }
 
     if (telemetry.inCalendarMeeting) {
+      const subject = telemetry.calendarMeetingSubject ?? 'Meeting';
       this.bannerEl.hidden = false;
-      this.bannerEl.textContent = `Calendar yield: ${telemetry.calendarMeetingSubject ?? 'Meeting'}`;
+      this.bannerEl.textContent = `Calendar yield: ${subject}`;
       return;
     }
 

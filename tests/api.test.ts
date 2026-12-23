@@ -55,7 +55,7 @@ describe('workHoursSync', () => {
         startTime: '08:30:00.0000000',
         endTime: '17:45:00.0000000',
         timeZone: {
-          name: 'W. Europe Standard Time',
+          name: 'Pacific Standard Time',
         },
       },
     };
@@ -66,7 +66,7 @@ describe('workHoursSync', () => {
       12345,
     );
     expect(parsed).not.toBeNull();
-    expect(parsed?.timeZone).toBe('W. Europe Standard Time');
+    expect(parsed?.timeZone).toBe('Pacific Standard Time');
     expect(parsed?.days[0].enabled).toBe(false);
     expect(parsed?.days[1]).toEqual({
       enabled: true,
@@ -112,16 +112,18 @@ describe('sessionGuard helpers', () => {
     resetMemoryStoreForTests();
   });
 
-  it('redacts emails, JWT tokens, query strings, and input values from diagnostic HTML', () => {
+  it('redacts emails, UUIDs, MRIs, JWTs, query strings, and values from diagnostic HTML', () => {
     const fakeJwt = [
       'eyJhbGciOiJIUzI1NiJ9',
       'eyJzdWIiOiIxMjM0NTY3ODkwIn0',
       'dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
     ].join('.');
+    const sampleOid = '11111111-2222-4333-8444-555555555555';
     const authUrl =
       'https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=123&nonce=secret';
     const raw = `
-      <div role="dialog" data-user="adrian.user@company.com">
+      <div role="dialog" data-user="pilot.user@example.com" data-oid="${sampleOid}">
+        <span data-mri="8:orgid:${sampleOid}">/api/mt/part/region-01/beta</span>
         <a href="${authUrl}">Sign in</a>
         <input type="hidden" value="${fakeJwt}" />
         <span>Token ${fakeJwt}</span>
@@ -129,10 +131,15 @@ describe('sessionGuard helpers', () => {
     `;
 
     const clean = sanitizeHtmlSnapshot(raw);
-    expect(clean).not.toContain('adrian.user@company.com');
+    expect(clean).not.toContain('pilot.user@example.com');
+    expect(clean).not.toContain(sampleOid);
+    expect(clean).not.toContain('region-01');
     expect(clean).not.toContain('nonce=secret');
     expect(clean).not.toContain(fakeJwt);
     expect(clean).toContain('[REDACTED_EMAIL]');
+    expect(clean).toContain('[REDACTED_ID]');
+    expect(clean).toContain('[REDACTED_MRI]');
+    expect(clean).toContain('[REDACTED_REGION]');
     expect(clean).toContain('[REDACTED_QUERY]');
     expect(clean).toContain('[REDACTED_JWT]');
   });
@@ -184,7 +191,7 @@ describe('sessionGuard helpers', () => {
     expect(isTeamsAuthRedirectUrl(badRedirect)).toBe(false);
   });
 
-  it('matches EN/IT timeout dialogs and detects real connected call DOM controls', () => {
+  it('matches localized M365 timeout dialogs and detects live call DOM controls', () => {
     const makeEl = (opts: {
       tagName?: string;
       text?: string;
@@ -209,17 +216,24 @@ describe('sessionGuard helpers', () => {
       return el as unknown as HTMLElement;
     };
 
-    const itaBtn = makeEl({ tagName: 'BUTTON', text: 'Accedi di nuovo' });
-    const itaDialog = makeEl({
-      text: 'Sessione scaduta. Esegui nuovamente l’accesso.',
-      children: {
-        'button, a[role="button"], [role="button"]': [itaBtn],
-      },
-    });
-    const fakeDocWithModal = {
-      querySelectorAll: (sel: string) => (sel.includes('[role="dialog"]') ? [itaDialog] : []),
-    } as unknown as ParentNode;
-    expect(findTeamsTimeoutAction(fakeDocWithModal)?.matchedText).toBe('Accedi di nuovo');
+    const localizedPrompts = [
+      { body: 'Ihre Sitzung ist abgelaufen. Bitte erneut anmelden.', cta: 'Erneut anmelden' },
+      { body: 'Tu sesión ha expirado. Vuelva a iniciar sesión.', cta: 'Iniciar sesión' },
+      { body: 'Votre session a expiré. Veuillez vous reconnecter.', cta: 'Se reconnecter' },
+    ];
+    for (const sample of localizedPrompts) {
+      const btn = makeEl({ tagName: 'BUTTON', text: sample.cta });
+      const dialog = makeEl({
+        text: sample.body,
+        children: {
+          'button, a[role="button"], [role="button"]': [btn],
+        },
+      });
+      const fakeDocWithModal = {
+        querySelectorAll: (sel: string) => (sel.includes('[role="dialog"]') ? [dialog] : []),
+      } as unknown as ParentNode;
+      expect(findTeamsTimeoutAction(fakeDocWithModal)?.matchedText).toBe(sample.cta);
+    }
 
     const idleDoc = {
       querySelectorAll: () => [],
@@ -360,7 +374,7 @@ describe('presenceClient and multi-source token discovery', () => {
     const spoofGraph = 'https://evil.example/?next=https://graph.microsoft.com/v1.0/me';
     const spoofGraphSub = 'https://graph.microsoft.com.evil.example/v1.0/me';
     const spoofTeams = 'https://teams.cloud.microsoft@evil.example/api/authsvc/v1.0/authz';
-    const spoofTeamsPath = 'https://evil.example/teams.cloud.microsoft/ups/emea/v1/me/presence';
+    const spoofTeamsPath = 'https://evil.example/teams.cloud.microsoft/ups/amer/v1/me/presence';
 
     expect(isGraphUrl(spoofGraph)).toBe(false);
     expect(isGraphUrl(spoofGraphSub)).toBe(false);
@@ -395,7 +409,7 @@ describe('presenceClient and multi-source token discovery', () => {
     setCapturedAuthForTests({
       presence: {
         token: 'mock-presence-bearer-token-1234567890',
-        baseUrl: 'https://teams.cloud.microsoft/ups/emea',
+        baseUrl: 'https://teams.cloud.microsoft/ups/amer',
         endpointId: 'ep-123',
         sessionId: 'sess-456',
         clientVersion: '1415/26113008715',
@@ -407,12 +421,12 @@ describe('presenceClient and multi-source token discovery', () => {
 
     const availResult = await pushForcedAvailability('Busy');
     expect(availResult.ok).toBe(true);
-    expect(calls[0]?.url).toBe('https://teams.cloud.microsoft/ups/emea/v1/me/forceavailability/');
+    expect(calls[0]?.url).toBe('https://teams.cloud.microsoft/ups/amer/v1/me/forceavailability/');
     expect(calls[0]?.init?.body).toBe(JSON.stringify({ availability: 'Busy' }));
 
     const noteResult = await publishPresenceNote('Focusing', 1_800_000_000_000);
     expect(noteResult.ok).toBe(true);
-    expect(calls[1]?.url).toBe('https://teams.cloud.microsoft/ups/emea/v1/me/publishnote');
+    expect(calls[1]?.url).toBe('https://teams.cloud.microsoft/ups/amer/v1/me/publishnote');
   });
 
   it('prioritizes valid presence-audience JWTs over Delve/Loki or expired tokens', () => {
@@ -446,7 +460,13 @@ describe('presenceClient and multi-source token discovery', () => {
         'msal.accesstoken.presence',
         JSON.stringify({
           secret: validPresenceJwt,
-          regionUrl: 'https://teams.cloud.microsoft/ups/emea',
+        }),
+      ],
+      [
+        'tmp.auth.v1.Discover.DISCOVER-REGION-GTM',
+        JSON.stringify({
+          middleTier: 'https://teams.cloud.microsoft/api/mt/part/apac-01',
+          unifiedPresence: 'https://teams.cloud.microsoft/ups/apac',
         }),
       ],
     ];
@@ -463,7 +483,7 @@ describe('presenceClient and multi-source token discovery', () => {
     const captured = scanStorageForPresenceToken([mockStorage]);
     expect(captured?.token).toBe(validPresenceJwt);
     expect(captured?.source).toBe('storage');
-    expect(captured?.baseUrl).toBe('https://teams.cloud.microsoft/ups/emea');
+    expect(captured?.baseUrl).toBe('https://teams.cloud.microsoft/ups/apac');
   });
   it('sends OffWork activity for Offline status and resets presence with empty body', async () => {
     expect(buildAvailabilityPayload('Busy')).toEqual({ availability: 'Busy' });
@@ -483,7 +503,7 @@ describe('presenceClient and multi-source token discovery', () => {
     setCapturedAuthForTests({
       presence: {
         token: 'mock-presence-bearer-token-1234567890',
-        baseUrl: 'https://teams.cloud.microsoft/ups/emea',
+        baseUrl: 'https://teams.cloud.microsoft/ups/amer',
         endpointId: null,
         sessionId: null,
         clientVersion: null,
@@ -613,6 +633,41 @@ describe('presenceClient and multi-source token discovery', () => {
       url: `https://teams.cloud.microsoft/ups/${targetRegion}/v1/me/forceavailability/`,
       body: '{}',
     });
+  });
+
+  it('upgrades an already-captured storage token baseUrl when region hints arrive later', () => {
+    const futureExp = Math.floor(Date.now() / 1000) + 3600;
+    const skypeJwt = makeTestJwt({ aud: 'https://api.spaces.skype.com', exp: futureExp });
+
+    setCapturedAuthForTests({
+      presence: {
+        token: skypeJwt,
+        baseUrl: 'https://teams.cloud.microsoft/ups/amer',
+        endpointId: null,
+        sessionId: null,
+        clientVersion: null,
+        source: 'storage',
+        capturedAt: Date.now(),
+      },
+    });
+
+    // JSON middle-tier hint upgrades unconfirmed storage baseUrl
+    extractTokenFromStorageValue(
+      'tmp.auth.v1.Discover.MT-ONLY',
+      JSON.stringify({ middleTier: 'https://teams.cloud.microsoft/api/mt/part/apac-02' }),
+    );
+    expect(tryCaptureTokenFromBrowserStorage()?.baseUrl).toBe(
+      'https://teams.cloud.microsoft/ups/apac',
+    );
+
+    // Explicit DISCOVER-REGION-GTM /ups/<region> URL overrides middle-tier hint
+    extractTokenFromStorageValue(
+      'tmp.auth.v1.Discover.DISCOVER-REGION-GTM',
+      JSON.stringify({ unifiedPresenceService: 'https://teams.cloud.microsoft/ups/emea' }),
+    );
+    expect(tryCaptureTokenFromBrowserStorage()?.baseUrl).toBe(
+      'https://teams.cloud.microsoft/ups/emea',
+    );
   });
 
   it('rejects empty workingHours.daysOfWeek payloads instead of disabling every day', () => {

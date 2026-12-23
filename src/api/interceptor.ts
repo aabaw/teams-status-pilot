@@ -154,7 +154,7 @@ export function discoverRegionFromPerformanceEntries(
     const upsMatch = /^(\/ups\/([a-z0-9-]+))(?:\/|$)/i.exec(parsed.pathname);
     if (upsMatch?.[1] && upsMatch[2]) {
       if (!discoveredUpsBaseUrl) {
-        discoveredUpsBaseUrl = `${parsed.origin}${upsMatch[1]}`;
+        applyDiscoveredUpsBaseUrl(`${parsed.origin}${upsMatch[1]}`);
       }
       return upsMatch[2].toLowerCase();
     }
@@ -170,7 +170,10 @@ export function discoverRegionFromPerformanceEntries(
 
 export function getRegionalUpsProbeOrder(): string[] {
   if (!discoveredRegionHint) {
-    discoveredRegionHint = discoverRegionFromPerformanceEntries();
+    const perfRegion = discoverRegionFromPerformanceEntries();
+    if (perfRegion) {
+      applyDiscoveredRegionHint(perfRegion);
+    }
   }
   const ordered: string[] = [];
   const pushUnique = (region: string | null | undefined): void => {
@@ -200,6 +203,11 @@ const JWT_PATTERN = /eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12
 const UPS_URL_PATTERN = new RegExp(
   'https://[a-z0-9.-]*teams\\.(?:cloud\\.microsoft|microsoft\\.com' +
     '|live\\.com|microsoft\\.us|microsoft\\.cn)/ups/[a-z0-9-]+',
+  'i',
+);
+const MT_URL_PATTERN = new RegExp(
+  'https://[a-z0-9.-]*teams\\.(?:cloud\\.microsoft|microsoft\\.com' +
+    '|live\\.com|microsoft\\.us|microsoft\\.cn)/api/mt/part/[a-z]+(?:-\\d+)?',
   'i',
 );
 const ENDPOINT_ID_PATTERN =
@@ -466,17 +474,45 @@ export function scorePresenceJwt(token: string, contextHint = '', nowMs = Date.n
   return -1;
 }
 
+function applyDiscoveredUpsBaseUrl(rawBaseUrl: string): void {
+  const clean = rawBaseUrl.replace(/\/+$/, '');
+  discoveredUpsBaseUrl = clean;
+  discoveredRegionHint = extractRegionHintFromUrl(clean) ?? discoveredRegionHint;
+  if (latestPresenceAuth && latestPresenceAuth.source !== 'fetch') {
+    latestPresenceAuth = {
+      ...latestPresenceAuth,
+      baseUrl: clean,
+    };
+  }
+}
+
+function applyDiscoveredRegionHint(regionHint: string): void {
+  const clean = regionHint.trim().toLowerCase();
+  if (!clean) {
+    return;
+  }
+  discoveredRegionHint = clean;
+  if (!discoveredUpsBaseUrl && latestPresenceAuth && latestPresenceAuth.source !== 'fetch') {
+    latestPresenceAuth = {
+      ...latestPresenceAuth,
+      baseUrl: `${getActiveTeamsOrigin()}/ups/${clean}`,
+    };
+  }
+}
+
 function inspectTextForHints(rawText: string): void {
   if (rawText.includes('/ups/')) {
     const upsMatch = UPS_URL_PATTERN.exec(rawText);
     if (upsMatch?.[0] && isTeamsUrl(upsMatch[0])) {
-      discoveredUpsBaseUrl = upsMatch[0];
-      discoveredRegionHint = extractRegionHintFromUrl(upsMatch[0]) ?? discoveredRegionHint;
+      applyDiscoveredUpsBaseUrl(upsMatch[0]);
     }
-  } else if (!discoveredRegionHint && rawText.includes('/api/mt/part/')) {
-    const hint = extractRegionHintFromUrl(rawText);
+  }
+  if (!discoveredRegionHint && rawText.includes('/api/mt/part/')) {
+    const mtMatch = MT_URL_PATTERN.exec(rawText);
+    const candidateUrl = mtMatch?.[0] ?? rawText;
+    const hint = extractRegionHintFromUrl(candidateUrl);
     if (hint) {
-      discoveredRegionHint = hint;
+      applyDiscoveredRegionHint(hint);
     }
   }
   if (/endpoint/i.test(rawText)) {
@@ -951,7 +987,10 @@ export function tryCaptureTokenFromBrowserStorage(targetWin?: Window): CapturedP
   }
 
   if (!discoveredRegionHint) {
-    discoveredRegionHint = discoverRegionFromPerformanceEntries();
+    const perfRegion = discoverRegionFromPerformanceEntries();
+    if (perfRegion) {
+      applyDiscoveredRegionHint(perfRegion);
+    }
   }
 
   if (!hasFreshHighConfidenceToken()) {
