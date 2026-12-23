@@ -1,5 +1,10 @@
 import { installInterceptors, tryCaptureTokenFromBrowserStorage } from './api/interceptor';
-import { notifyHttpAuthFailure, startSessionGuard } from './api/sessionGuard';
+import {
+  notifyHttpAuthFailure,
+  notifyHttpAuthSuccess,
+  notifyRealCallStateChange,
+  startSessionGuard,
+} from './api/sessionGuard';
 import { parseWorkHoursPayload } from './api/workHoursSync';
 import { PilotEngine } from './engine/stateMachine';
 import { getPilotStore } from './storage/store';
@@ -31,6 +36,9 @@ function bootstrap(): void {
     onCallActivityChange: (inCall) => {
       engine.notifyCallActivity(inCall);
     },
+    onRealCallChange: (inRealCall) => {
+      notifyRealCallStateChange(inRealCall);
+    },
     onOwnPresenceObserved: (availability) => {
       engine.notifyObservedOwnPresence(availability);
     },
@@ -39,6 +47,9 @@ function bootstrap(): void {
     },
     onAuthFailure: (url, status) => {
       notifyHttpAuthFailure(url, status);
+    },
+    onAuthSuccess: (url) => {
+      notifyHttpAuthSuccess(url);
     },
     onCalendarEvents: (_url, payload) => {
       engine.notifyCalendarPayload(payload);

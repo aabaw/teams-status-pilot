@@ -22,9 +22,11 @@ export interface InterceptorCallbacks {
   onWorkHoursPayload?: (url: string, payload: unknown) => void;
   onCalendarEvents?: (url: string, payload: unknown) => void;
   onCallActivityChange?: (inCall: boolean) => void;
+  onRealCallChange?: (inRealCall: boolean) => void;
   onOwnPresenceObserved?: (availability: PresenceStatus, url: string) => void;
   onScreenShareChange?: (sharing: boolean) => void;
   onAuthFailure?: (url: string, status: number) => void;
+  onAuthSuccess?: (url: string, status: number) => void;
 }
 
 export interface JwtMetadata {
@@ -34,29 +36,172 @@ export interface JwtMetadata {
 }
 
 const FALLBACK_TEAMS_ORIGIN = 'https://teams.cloud.microsoft';
-const DEFAULT_UPS_REGION = 'emea';
+const MACRO_UPS_REGIONS = ['amer', 'emea', 'apac'] as const;
+const TEAMS_HOST_SUFFIXES = [
+  'teams.cloud.microsoft',
+  'teams.microsoft.com',
+  'teams.live.com',
+  'teams.microsoft.us',
+  'teams.microsoft.cn',
+] as const;
+const GRAPH_HOST_SUFFIXES = [
+  'graph.microsoft.com',
+  'graph.microsoft.us',
+  'dod-graph.microsoft.us',
+  'microsoftgraph.chinacloudapi.cn',
+] as const;
+const PRESENCE_HOST_SUFFIXES = [
+  'presence.teams.microsoft.com',
+  'presence.teams.cloud.microsoft',
+  'presence.teams.microsoft.us',
+  'presence.teams.microsoft.cn',
+] as const;
+const FLIGHTPROXY_HOST_PATTERN = /(?:^|\.)flightproxy\.teams\./i;
+
+function isExactOrSubdomain(hostname: string, domain: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === domain || lower.endsWith(`.${domain}`);
+}
+
+export function parseHttpUrl(rawUrl: string, baseOrigin?: string): URL | null {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
+    return null;
+  }
+  try {
+    const parsed = baseOrigin ? new URL(rawUrl, baseOrigin) : new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function isTeamsOriginHost(hostname: string): boolean {
+  return TEAMS_HOST_SUFFIXES.some((suffix) => isExactOrSubdomain(hostname, suffix));
+}
+
+export function isGraphHostname(hostname: string): boolean {
+  return GRAPH_HOST_SUFFIXES.some((suffix) => isExactOrSubdomain(hostname, suffix));
+}
+
+export function isPresenceHostname(hostname: string): boolean {
+  return PRESENCE_HOST_SUFFIXES.some((suffix) => isExactOrSubdomain(hostname, suffix));
+}
+
+export function isFlightProxyHostname(hostname: string): boolean {
+  return isTeamsOriginHost(hostname) && FLIGHTPROXY_HOST_PATTERN.test(hostname);
+}
+
+export function isTeamsUrl(rawUrl: string, baseOrigin?: string): boolean {
+  const parsed = parseHttpUrl(rawUrl, baseOrigin);
+  return parsed !== null && isTeamsOriginHost(parsed.hostname);
+}
+
+export function isGraphUrl(rawUrl: string, baseOrigin?: string): boolean {
+  const parsed = parseHttpUrl(rawUrl, baseOrigin);
+  return parsed !== null && isGraphHostname(parsed.hostname);
+}
 
 function getActiveTeamsOrigin(): string {
   if (typeof window !== 'undefined' && window.location?.origin) {
-    const host = window.location.hostname;
-    if (
-      host.endsWith('teams.cloud.microsoft') ||
-      host.endsWith('teams.microsoft.com') ||
-      host.endsWith('teams.live.com')
-    ) {
+    if (isTeamsOriginHost(window.location.hostname)) {
       return window.location.origin;
     }
   }
   return FALLBACK_TEAMS_ORIGIN;
 }
 
-function getDefaultPresenceBaseUrl(): string {
-  return `${getActiveTeamsOrigin()}/ups/${DEFAULT_UPS_REGION}`;
+export function extractRegionHintFromUrl(url: string): string | null {
+  const parsed = parseHttpUrl(url, getActiveTeamsOrigin());
+  if (!parsed || !isTeamsOriginHost(parsed.hostname)) {
+    return null;
+  }
+  const upsMatch = /\/ups\/([a-z0-9-]+)/i.exec(parsed.pathname);
+  if (upsMatch?.[1]) {
+    return upsMatch[1].toLowerCase();
+  }
+  const mtMatch = /\/api\/mt\/part\/([a-z]+)(?:-\d+)?(?:\/|$)/i.exec(parsed.pathname);
+  if (mtMatch?.[1]) {
+    return mtMatch[1].toLowerCase();
+  }
+  return null;
 }
+
+export function discoverRegionFromPerformanceEntries(
+  entries?: readonly { name: string }[],
+): string | null {
+  let resourceEntries = entries;
+  if (!resourceEntries) {
+    const perf = typeof performance !== 'undefined' ? performance : undefined;
+    if (!perf || typeof perf.getEntriesByType !== 'function') {
+      return null;
+    }
+    try {
+      resourceEntries = perf.getEntriesByType('resource') as readonly { name: string }[];
+    } catch {
+      return null;
+    }
+  }
+
+  let mtFallback: string | null = null;
+  for (const entry of resourceEntries) {
+    const parsed = parseHttpUrl(entry.name, getActiveTeamsOrigin());
+    if (!parsed || !isTeamsOriginHost(parsed.hostname)) {
+      continue;
+    }
+    const upsMatch = /^(\/ups\/([a-z0-9-]+))(?:\/|$)/i.exec(parsed.pathname);
+    if (upsMatch?.[1] && upsMatch[2]) {
+      if (!discoveredUpsBaseUrl) {
+        discoveredUpsBaseUrl = `${parsed.origin}${upsMatch[1]}`;
+      }
+      return upsMatch[2].toLowerCase();
+    }
+    if (!mtFallback) {
+      const mtMatch = /\/api\/mt\/part\/([a-z]+)(?:-\d+)?(?:\/|$)/i.exec(parsed.pathname);
+      if (mtMatch?.[1]) {
+        mtFallback = mtMatch[1].toLowerCase();
+      }
+    }
+  }
+  return mtFallback;
+}
+
+export function getRegionalUpsProbeOrder(): string[] {
+  if (!discoveredRegionHint) {
+    discoveredRegionHint = discoverRegionFromPerformanceEntries();
+  }
+  const ordered: string[] = [];
+  const pushUnique = (region: string | null | undefined): void => {
+    if (!region) {
+      return;
+    }
+    const clean = region.toLowerCase();
+    if (clean.length > 0 && !ordered.includes(clean)) {
+      ordered.push(clean);
+    }
+  };
+  pushUnique(discoveredRegionHint);
+  for (const region of MACRO_UPS_REGIONS) {
+    pushUnique(region);
+  }
+  return ordered;
+}
+
+function getDefaultPresenceBaseUrl(): string {
+  const preferredRegion = getRegionalUpsProbeOrder()[0] ?? 'amer';
+  return `${getActiveTeamsOrigin()}/ups/${preferredRegion}`;
+}
+
 const FRESH_TOKEN_TTL_MS = 10 * 60_000;
 const EXPIRY_SAFETY_BUFFER_MS = 20_000;
 const JWT_PATTERN = /eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}/g;
-const UPS_URL_PATTERN = /https:\/\/teams\.(?:cloud\.microsoft|microsoft\.com)\/ups\/[a-z0-9-]+/i;
+const UPS_URL_PATTERN = new RegExp(
+  'https://[a-z0-9.-]*teams\\.(?:cloud\\.microsoft|microsoft\\.com' +
+    '|live\\.com|microsoft\\.us|microsoft\\.cn)/ups/[a-z0-9-]+',
+  'i',
+);
 const ENDPOINT_ID_PATTERN =
   /"(?:endpointId|endpoint_id|clientEndpointId|x-ms-endpoint-id)"\s*:\s*"([0-9a-fA-F-]{32,36})"/i;
 
@@ -67,6 +212,10 @@ const CALL_ACTIVITIES = new Set([
   'Presenting',
   'UrgentInterruptionsOnly',
 ]);
+
+// Strictly real connected calls (excludes scheduled-meeting InAMeeting and DND)
+const CONNECTED_CALL_ACTIVITIES = new Set(['InACall', 'InAConferenceCall', 'Presenting']);
+const OWN_CALL_PRESENCE_TTL_MS = 90_000;
 
 const NON_PRESENCE_AUDIENCES = [
   'loki.delve.office.com',
@@ -83,13 +232,19 @@ let nativeFetchRef: typeof fetch | null = null;
 let latestPresenceAuth: CapturedPresenceAuth | null = null;
 let latestGraphAuth: CapturedGraphAuth | null = null;
 let discoveredUpsBaseUrl: string | null = null;
+let discoveredRegionHint: string | null = null;
 let discoveredEndpointId: string | null = null;
 let activeShareStreams = 0;
+let ownPresenceInConnectedCall = false;
+let ownPresenceCallUpdatedAt = 0;
+let lastEmittedRealCall = false;
 let idbScanInFlight = false;
 let lastIdbScanAt = 0;
 let lastWorkerHintScanAt = 0;
 let currentCallbacks: InterceptorCallbacks = {};
 const observedWorkers = new WeakSet<object>();
+const activePeerConnections = new Set<RTCPeerConnection>();
+const activeUserMediaStreams = new Set<MediaStream>();
 
 function getOptionalTargetWindow(): (Window & typeof globalThis) | null {
   if (typeof unsafeWindow !== 'undefined') {
@@ -157,38 +312,44 @@ function extractBearerToken(input: RequestInfo | URL, init?: RequestInit): strin
 }
 
 function isPresenceUrl(url: string): boolean {
+  const parsed = parseHttpUrl(url, getActiveTeamsOrigin());
+  if (!parsed || !isTeamsOriginHost(parsed.hostname)) {
+    return false;
+  }
+  const path = parsed.pathname.toLowerCase();
   return (
-    url.includes('/ups/') ||
-    url.includes('presence.teams.microsoft.com') ||
-    url.includes('presence.teams.cloud.microsoft') ||
-    url.includes('/v1/me/forceavailability') ||
-    url.includes('/v1/me/reportmyactivity') ||
-    url.includes('/v1/me/publishnote') ||
-    url.includes('/v1/me/endpoints')
+    isPresenceHostname(parsed.hostname) ||
+    path.includes('/ups/') ||
+    path.includes('/v1/me/forceavailability') ||
+    path.includes('/v1/me/reportmyactivity') ||
+    path.includes('/v1/me/publishnote') ||
+    path.includes('/v1/me/endpoints')
   );
 }
 
 function isWorkHoursUrl(url: string): boolean {
-  const lower = url.toLowerCase();
+  const parsed = parseHttpUrl(url, getActiveTeamsOrigin());
+  if (!parsed) {
+    return false;
+  }
+  const path = parsed.pathname.toLowerCase();
   return (
-    lower.includes('/mailboxsettings') ||
-    lower.includes('/workhoursandlocations') ||
-    lower.includes('workinghours')
+    path.includes('/mailboxsettings') ||
+    path.includes('/workhoursandlocations') ||
+    path.includes('workinghours')
   );
 }
 
 export function derivePresenceBaseUrl(url: string, fallbackBase?: string | null): string {
-  try {
-    const parsed = new URL(url, getActiveTeamsOrigin());
-    const upsMatch = /^(https?:\/\/[^/]+\/ups\/[^/]+)/.exec(parsed.toString());
+  const parsed = parseHttpUrl(url, getActiveTeamsOrigin());
+  if (parsed && isTeamsOriginHost(parsed.hostname)) {
+    const upsMatch = /^(\/ups\/[^/]+)/i.exec(parsed.pathname);
     if (upsMatch?.[1]) {
-      return upsMatch[1];
+      return `${parsed.origin}${upsMatch[1]}`;
     }
-    if (parsed.hostname.includes('presence.teams.')) {
+    if (isPresenceHostname(parsed.hostname)) {
       return parsed.origin;
     }
-  } catch {
-    // Keep fallback if URL parsing fails
   }
   return fallbackBase ?? discoveredUpsBaseUrl ?? getDefaultPresenceBaseUrl();
 }
@@ -234,8 +395,25 @@ export function decodeJwtMetadata(token: string): JwtMetadata {
   }
 }
 
+function extractAudienceHostname(aud: string): string | null {
+  const trimmed = aud.trim().toLowerCase();
+  if (!trimmed) {
+    return null;
+  }
+  const parsed = parseHttpUrl(trimmed);
+  if (parsed) {
+    return parsed.hostname.toLowerCase();
+  }
+  return trimmed.replace(/\/+$/, '').split('/')[0] ?? null;
+}
+
 function isGraphAudience(aud: string): boolean {
-  return aud.includes('graph.microsoft.com') || aud === '00000003-0000-0000-c000-000000000000';
+  const trimmed = aud.trim().toLowerCase();
+  if (trimmed === '00000003-0000-0000-c000-000000000000') {
+    return true;
+  }
+  const host = extractAudienceHostname(trimmed);
+  return host !== null && isGraphHostname(host);
 }
 
 function isGraphTokenUsable(auth: CapturedGraphAuth | null, nowMs = Date.now()): boolean {
@@ -254,28 +432,29 @@ export function scorePresenceJwt(token: string, contextHint = '', nowMs = Date.n
   if (isGraphAudience(meta.aud)) {
     return -1;
   }
+  const audHost = extractAudienceHostname(meta.aud);
   for (const blocked of NON_PRESENCE_AUDIENCES) {
-    if (meta.aud.includes(blocked.toLowerCase())) {
+    const blockedLower = blocked.toLowerCase();
+    if (
+      (audHost !== null && isExactOrSubdomain(audHost, blockedLower)) ||
+      (blockedLower === 'cortana' && meta.aud.includes(blockedLower))
+    ) {
       return -1;
     }
   }
 
   const lowerHint = contextHint.toLowerCase();
-  if (meta.aud.includes('presence.teams.')) {
+  if (audHost !== null && isPresenceHostname(audHost)) {
     return 100;
   }
   if (
     meta.scp.includes('unifiedpresence') ||
-    lowerHint.includes('presence.teams.') ||
+    PRESENCE_HOST_SUFFIXES.some((host) => lowerHint.includes(host)) ||
     lowerHint.includes('unifiedpresence')
   ) {
     return 90;
   }
-  if (
-    meta.aud.includes('api.spaces.skype.com') ||
-    meta.aud.includes('teams.microsoft.com') ||
-    meta.aud.includes('teams.cloud.microsoft')
-  ) {
+  if (audHost !== null && (audHost === 'api.spaces.skype.com' || isTeamsOriginHost(audHost))) {
     return 65;
   }
   if (meta.aud.length === 0 && (lowerHint.includes('presence') || lowerHint.includes('loki'))) {
@@ -290,8 +469,14 @@ export function scorePresenceJwt(token: string, contextHint = '', nowMs = Date.n
 function inspectTextForHints(rawText: string): void {
   if (rawText.includes('/ups/')) {
     const upsMatch = UPS_URL_PATTERN.exec(rawText);
-    if (upsMatch?.[0]) {
+    if (upsMatch?.[0] && isTeamsUrl(upsMatch[0])) {
       discoveredUpsBaseUrl = upsMatch[0];
+      discoveredRegionHint = extractRegionHintFromUrl(upsMatch[0]) ?? discoveredRegionHint;
+    }
+  } else if (!discoveredRegionHint && rawText.includes('/api/mt/part/')) {
+    const hint = extractRegionHintFromUrl(rawText);
+    if (hint) {
+      discoveredRegionHint = hint;
     }
   }
   if (/endpoint/i.test(rawText)) {
@@ -765,6 +950,10 @@ export function tryCaptureTokenFromBrowserStorage(targetWin?: Window): CapturedP
     }
   }
 
+  if (!discoveredRegionHint) {
+    discoveredRegionHint = discoverRegionFromPerformanceEntries();
+  }
+
   if (!hasFreshHighConfidenceToken()) {
     void scanIndexedDbForToken(win);
   }
@@ -789,6 +978,7 @@ export function hasConfirmedUpsBaseUrl(): boolean {
 export function setDiscoveredUpsBaseUrl(baseUrl: string): void {
   const clean = baseUrl.replace(/\/+$/, '');
   discoveredUpsBaseUrl = clean;
+  discoveredRegionHint = extractRegionHintFromUrl(clean) ?? discoveredRegionHint;
   if (latestPresenceAuth) {
     latestPresenceAuth = {
       ...latestPresenceAuth,
@@ -837,7 +1027,13 @@ async function rewriteIdleActivityRequest(
   input: RequestInfo | URL,
   init?: RequestInit,
 ): Promise<{ input: RequestInfo | URL; init: RequestInit | undefined }> {
-  if (!url.includes('/v1/me/reportmyactivity') || !currentCallbacks.shouldForceActiveReport?.()) {
+  const parsed = parseHttpUrl(url, getActiveTeamsOrigin());
+  if (
+    !parsed ||
+    !isTeamsOriginHost(parsed.hostname) ||
+    !parsed.pathname.toLowerCase().includes('/v1/me/reportmyactivity') ||
+    !currentCallbacks.shouldForceActiveReport?.()
+  ) {
     return { input, init };
   }
   if (init && typeof init.body === 'string') {
@@ -862,7 +1058,100 @@ async function rewriteIdleActivityRequest(
 }
 
 function isOwnPresenceEndpoint(url: string): boolean {
-  return url.includes('/v1/me/presence') || url.includes('/v1/me/forceavailability');
+  const parsed = parseHttpUrl(url, getActiveTeamsOrigin());
+  if (!parsed || !isTeamsOriginHost(parsed.hostname)) {
+    return false;
+  }
+  const path = parsed.pathname.toLowerCase();
+  return path.includes('/v1/me/presence') || path.includes('/v1/me/forceavailability');
+}
+
+function isPeerConnectionInLiveCall(pc: RTCPeerConnection): boolean {
+  const connState = pc.connectionState;
+  const iceState = pc.iceConnectionState;
+  if (connState === 'closed' || connState === 'failed') {
+    return false;
+  }
+  const connected =
+    connState === 'connected' || iceState === 'connected' || iceState === 'completed';
+  if (!connected) {
+    return false;
+  }
+  try {
+    const senders = typeof pc.getSenders === 'function' ? pc.getSenders() : [];
+    const receivers = typeof pc.getReceivers === 'function' ? pc.getReceivers() : [];
+    const hasLiveSender = senders.some((s) => s.track !== null && s.track.readyState === 'live');
+    const hasLiveReceiver = receivers.some(
+      (r) => r.track !== null && r.track.readyState === 'live',
+    );
+    return hasLiveSender || hasLiveReceiver;
+  } catch {
+    return true;
+  }
+}
+
+function hasLivePeerConnection(): boolean {
+  for (const pc of activePeerConnections) {
+    if (pc.connectionState === 'closed') {
+      activePeerConnections.delete(pc);
+      continue;
+    }
+    if (isPeerConnectionInLiveCall(pc)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasActiveMediaDeviceStream(): boolean {
+  for (const stream of activeUserMediaStreams) {
+    const anyLive = stream.getTracks().some((track) => track.readyState === 'live');
+    if (!anyLive) {
+      activeUserMediaStreams.delete(stream);
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function hasFreshOwnCallPresence(nowMs = Date.now()): boolean {
+  if (!ownPresenceInConnectedCall) {
+    return false;
+  }
+  if (nowMs - ownPresenceCallUpdatedAt > OWN_CALL_PRESENCE_TTL_MS) {
+    ownPresenceInConnectedCall = false;
+    return false;
+  }
+  return true;
+}
+
+export function hasConfirmedRealCallMedia(nowMs = Date.now()): boolean {
+  return activeShareStreams > 0 || hasLivePeerConnection() || hasFreshOwnCallPresence(nowMs);
+}
+
+function emitRealCallState(nowMs = Date.now()): void {
+  const next = hasConfirmedRealCallMedia(nowMs) || hasActiveMediaDeviceStream();
+  if (next === lastEmittedRealCall) {
+    return;
+  }
+  lastEmittedRealCall = next;
+  currentCallbacks.onRealCallChange?.(next);
+}
+
+function extractActivityFromPayload(payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return null;
+  }
+  const record = payload as Record<string, unknown>;
+  const userNote = record.userNote as Record<string, unknown> | undefined;
+  if (typeof record.activity === 'string') {
+    return record.activity;
+  }
+  if (typeof userNote?.activity === 'string') {
+    return userNote.activity;
+  }
+  return null;
 }
 
 function inspectOwnPresencePayload(url: string, payload: unknown): void {
@@ -881,21 +1170,16 @@ function inspectOwnPresencePayload(url: string, payload: unknown): void {
   ) {
     currentCallbacks.onOwnPresenceObserved?.(availability as PresenceStatus, url);
   }
+  const activity = extractActivityFromPayload(payload);
+  if (activity) {
+    ownPresenceInConnectedCall = CONNECTED_CALL_ACTIVITIES.has(activity);
+    ownPresenceCallUpdatedAt = Date.now();
+    emitRealCallState(ownPresenceCallUpdatedAt);
+  }
 }
 
 function inspectPresencePayloadForCalls(payload: unknown): void {
-  if (!payload || typeof payload !== 'object') {
-    return;
-  }
-  const record = payload as Record<string, unknown>;
-  const userNote = record.userNote as Record<string, unknown> | undefined;
-  const activity =
-    typeof record.activity === 'string'
-      ? record.activity
-      : typeof userNote?.activity === 'string'
-        ? userNote.activity
-        : null;
-
+  const activity = extractActivityFromPayload(payload);
   if (activity) {
     currentCallbacks.onCallActivityChange?.(CALL_ACTIVITIES.has(activity));
   }
@@ -915,9 +1199,91 @@ function hookDisplayMedia(targetWin: Window & typeof globalThis): void {
   };
 }
 
+function hookUserMedia(targetWin: Window & typeof globalThis): void {
+  const mediaDevices = targetWin.navigator?.mediaDevices;
+  if (typeof mediaDevices?.getUserMedia !== 'function') {
+    return;
+  }
+
+  const originalGetUserMedia = mediaDevices.getUserMedia.bind(mediaDevices);
+  mediaDevices.getUserMedia = async (constraints?: MediaStreamConstraints) => {
+    const stream = await originalGetUserMedia(constraints);
+    trackUserMediaStream(stream);
+    return stream;
+  };
+}
+
+function trackUserMediaStream(stream: MediaStream): void {
+  const tracks = stream.getTracks();
+  if (!tracks.some((t) => (t.kind === 'audio' || t.kind === 'video') && t.readyState === 'live')) {
+    return;
+  }
+  activeUserMediaStreams.add(stream);
+  emitRealCallState();
+
+  const checkEnded = (): void => {
+    if (!activeUserMediaStreams.has(stream)) {
+      return;
+    }
+    const anyLive = stream.getTracks().some((track) => track.readyState === 'live');
+    if (anyLive) {
+      return;
+    }
+    activeUserMediaStreams.delete(stream);
+    emitRealCallState();
+  };
+
+  for (const track of tracks) {
+    track.addEventListener('ended', checkEnded);
+    const originalStop = track.stop.bind(track);
+    track.stop = () => {
+      originalStop();
+      checkEnded();
+    };
+  }
+}
+
+function hookWebRtc(targetWin: Window & typeof globalThis): void {
+  const OrigPc = targetWin.RTCPeerConnection;
+  if (typeof OrigPc !== 'function' || typeof Proxy !== 'function') {
+    return;
+  }
+  try {
+    targetWin.RTCPeerConnection = new Proxy(OrigPc, {
+      construct(target, args, newTarget) {
+        const pc = Reflect.construct(target, args, newTarget) as RTCPeerConnection;
+        activePeerConnections.add(pc);
+        const onStateChange = (): void => {
+          if (pc.connectionState === 'closed' || pc.connectionState === 'failed') {
+            activePeerConnections.delete(pc);
+          }
+          emitRealCallState();
+        };
+        pc.addEventListener('connectionstatechange', onStateChange);
+        pc.addEventListener('iceconnectionstatechange', onStateChange);
+        pc.addEventListener('track', () => {
+          emitRealCallState();
+        });
+        if (typeof pc.close === 'function') {
+          const origClose = pc.close.bind(pc);
+          pc.close = () => {
+            activePeerConnections.delete(pc);
+            origClose();
+            emitRealCallState();
+          };
+        }
+        return pc;
+      },
+    });
+  } catch {
+    // Ignore environments where RTCPeerConnection cannot be proxied
+  }
+}
+
 function trackScreenShareStream(stream: MediaStream): void {
   activeShareStreams += 1;
   currentCallbacks.onScreenShareChange?.(true);
+  emitRealCallState();
 
   let streamClosed = false;
   const markEnded = (): void => {
@@ -933,6 +1299,7 @@ function trackScreenShareStream(stream: MediaStream): void {
     if (activeShareStreams === 0) {
       currentCallbacks.onScreenShareChange?.(false);
     }
+    emitRealCallState();
   };
 
   for (const track of stream.getTracks()) {
@@ -966,6 +1333,19 @@ export function installInterceptors(callbacks: InterceptorCallbacks = {}): void 
     const url = extractRequestUrl(input);
     const bearer = extractBearerToken(input, init);
 
+    if (!discoveredUpsBaseUrl) {
+      const regionHint = extractRegionHintFromUrl(url);
+      if (regionHint) {
+        discoveredRegionHint = regionHint;
+        if (latestPresenceAuth && latestPresenceAuth.source !== 'fetch') {
+          latestPresenceAuth = {
+            ...latestPresenceAuth,
+            baseUrl: `${getActiveTeamsOrigin()}/ups/${regionHint}`,
+          };
+        }
+      }
+    }
+
     if (bearer && isPresenceUrl(url)) {
       const endpointId =
         tryExtractEndpointId(input, init) ?? latestPresenceAuth?.endpointId ?? null;
@@ -977,6 +1357,7 @@ export function installInterceptors(callbacks: InterceptorCallbacks = {}): void 
         null;
       const baseUrl = derivePresenceBaseUrl(url, latestPresenceAuth?.baseUrl);
       discoveredUpsBaseUrl = baseUrl;
+      discoveredRegionHint = extractRegionHintFromUrl(baseUrl) ?? discoveredRegionHint;
       if (endpointId) {
         discoveredEndpointId = endpointId;
       }
@@ -990,7 +1371,7 @@ export function installInterceptors(callbacks: InterceptorCallbacks = {}): void 
         capturedAt: Date.now(),
       };
       currentCallbacks.onPresenceToken?.(latestPresenceAuth);
-    } else if (bearer && url.includes('graph.microsoft.com')) {
+    } else if (bearer && isGraphUrl(url, getActiveTeamsOrigin())) {
       latestGraphAuth = {
         token: bearer,
         capturedAt: Date.now(),
@@ -1002,11 +1383,17 @@ export function installInterceptors(callbacks: InterceptorCallbacks = {}): void 
     const fetchFn = nativeFetchRef ?? fetch;
     const response = await fetchFn(effective.input, effective.init);
 
-    if (
-      response.status === 401 &&
-      (isPresenceUrl(url) || url.includes('teams.') || url.includes('graph.microsoft.com'))
-    ) {
+    const activeOrigin = getActiveTeamsOrigin();
+    const isTrackedAuthUrl =
+      isPresenceUrl(url) || isTeamsUrl(url, activeOrigin) || isGraphUrl(url, activeOrigin);
+    if (response.status === 401 && isTrackedAuthUrl) {
+      if (isOwnPresenceEndpoint(url)) {
+        ownPresenceInConnectedCall = false;
+        emitRealCallState();
+      }
       currentCallbacks.onAuthFailure?.(url, response.status);
+    } else if (response.ok && isTrackedAuthUrl) {
+      currentCallbacks.onAuthSuccess?.(url, response.status);
     }
 
     if (response.ok && isWorkHoursUrl(url)) {
@@ -1019,7 +1406,10 @@ export function installInterceptors(callbacks: InterceptorCallbacks = {}): void 
         .catch(() => {
           // Ignore non-JSON bodies
         });
-    } else if (response.ok && url.toLowerCase().includes('calendarview')) {
+    } else if (
+      response.ok &&
+      (parseHttpUrl(url, activeOrigin)?.pathname.toLowerCase().includes('calendarview') ?? false)
+    ) {
       response
         .clone()
         .json()
@@ -1032,7 +1422,9 @@ export function installInterceptors(callbacks: InterceptorCallbacks = {}): void 
     } else if (
       response.ok &&
       isPresenceUrl(url) &&
-      (url.includes('/v1/presence') || isOwnPresenceEndpoint(url))
+      ((parseHttpUrl(url, activeOrigin)?.pathname.toLowerCase().includes('/v1/presence') ??
+        false) ||
+        isOwnPresenceEndpoint(url))
     ) {
       response
         .clone()
@@ -1051,6 +1443,8 @@ export function installInterceptors(callbacks: InterceptorCallbacks = {}): void 
 
   hookWorkerMessaging(targetWin);
   hookDisplayMedia(targetWin);
+  hookUserMedia(targetWin);
+  hookWebRtc(targetWin);
 
   tryCaptureTokenFromBrowserStorage(targetWin);
   targetWin.setTimeout(() => {
@@ -1084,6 +1478,15 @@ export function getCapturedGraphAuth(): CapturedGraphAuth | null {
   return latestGraphAuth;
 }
 
+export function resetRealCallStateForTests(): void {
+  activeShareStreams = 0;
+  ownPresenceInConnectedCall = false;
+  ownPresenceCallUpdatedAt = 0;
+  lastEmittedRealCall = false;
+  activePeerConnections.clear();
+  activeUserMediaStreams.clear();
+}
+
 export function setCapturedAuthForTests(params: {
   presence?: CapturedPresenceAuth | null;
   graph?: CapturedGraphAuth | null;
@@ -1093,6 +1496,7 @@ export function setCapturedAuthForTests(params: {
     latestPresenceAuth = params.presence ?? null;
     if (params.presence === null) {
       discoveredUpsBaseUrl = null;
+      discoveredRegionHint = null;
       discoveredEndpointId = null;
     }
   }

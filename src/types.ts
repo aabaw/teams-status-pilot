@@ -153,7 +153,13 @@ export type SessionDiagnosticEvent =
   | 'http-401'
   | 'timeout-dialog-detected'
   | 'auto-click-triggered'
+  | 'auth-storm-detected'
+  | 'auth-storm-reload'
+  | 'auth-storm-recovered'
+  | 'deferred-during-call'
+  | 'deferred-recovery-resumed'
   | 'entra-account-tile'
+  | 'entra-kmsi-confirmed'
   | 'loop-guard-paused';
 
 export interface SessionDiagnosticEntry {
