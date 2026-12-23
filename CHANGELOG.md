@@ -2,6 +2,14 @@
 
 All notable changes to **Teams Status Pilot** are documented in this file.
 
+## [1.0.2](https://github.com/aabaw/teams-status-pilot/compare/v1.0.1...v1.0.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **api:** propagate late-discovered UPS URLs and expand localized session prompts ([#6](https://github.com/aabaw/teams-status-pilot/issues/6)) ([1ca41c6](https://github.com/aabaw/teams-status-pilot/commit/1ca41c6b8e16cf8be47032bf1f8a93bcdb4070ad))
+* **session-guard:** recover silent 401 storms and defer sign-in during live calls ([#4](https://github.com/aabaw/teams-status-pilot/issues/4)) ([80eab6a](https://github.com/aabaw/teams-status-pilot/commit/80eab6a832d3a817711e094106e6a104d76e018d))
+
 ## [1.0.1](https://github.com/aabaw/teams-status-pilot/compare/v1.0.0...v1.0.1) (2026-12-18)
 
 
