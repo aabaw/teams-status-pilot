@@ -62,6 +62,7 @@ interface ActiveWatchHooks {
 let activeWatchHooks: ActiveWatchHooks | null = null;
 
 const TIMEOUT_TEXT_PATTERNS: readonly RegExp[] = [
+  // en
   /session\s+(has\s+)?expired/i,
   /session\s+(has\s+)?timed\s+out/i,
   /sign\s+(back\s+)?in\s+again/i,
@@ -73,15 +74,40 @@ const TIMEOUT_TEXT_PATTERNS: readonly RegExp[] = [
   /log\s+in\s+again/i,
   /authentication\s+(expired|required)/i,
   /refresh\s+your\s+session/i,
+  // de
+  /sitzung\s+(ist\s+)?abgelaufen/i,
+  /erneut\s+anmelden/i,
+  /anmeldung\s+(abgelaufen|erforderlich)/i,
+  /sitzung\s+aktualisieren/i,
+  // es
+  /sesi[óo]n\s+(ha\s+)?(expirado|caducado)/i,
+  /vuelva\s+a\s+iniciar\s+sesi[óo]n/i,
+  /iniciar\s+sesi[óo]n\s+de\s+nuevo/i,
+  /autenticaci[óo]n\s+(expirada|necesaria|requerida)/i,
+  /actualizar\s+(la\s+)?sesi[óo]n/i,
+  // fr
+  /session\s+(a\s+)?expir[ée]/i,
+  /reconnectez-vous/i,
+  /se\s+reconnecter/i,
+  /authentification\s+(expir[ée]e|requise)/i,
+  /actualiser\s+(votre|la)\s+session/i,
+  // it
   /sessione\s+scaduta/i,
   /accedi\s+di\s+nuovo/i,
   /esegui\s+nuovamente\s+l['’]?accesso/i,
   /non\s+[èe]\s+stato\s+possibile\s+accedere/i,
   /autenticazione\s+(scaduta|richiesta)/i,
   /aggiorna\s+la\s+sessione/i,
+  // pt
+  /sess[ãa]o\s+(foi\s+)?expir(ou|ada)/i,
+  /inicie\s+sess[ãa]o\s+novamente/i,
+  /entrar\s+novamente/i,
+  /autentica[çc][ãa]o\s+(expirada|necess[áa]ria)/i,
+  /atualizar\s+(a\s+)?sess[ãa]o/i,
 ];
 
 const SIGN_IN_CTA_PATTERNS: readonly RegExp[] = [
+  // en
   /^sign\s*in$/i,
   /^sign\s*(back\s*)?in\s*again$/i,
   /^reconnect$/i,
@@ -89,6 +115,31 @@ const SIGN_IN_CTA_PATTERNS: readonly RegExp[] = [
   /^reload$/i,
   /^try\s*again$/i,
   /^continue$/i,
+  // de
+  /^anmelden$/i,
+  /^erneut\s+anmelden$/i,
+  /^neu\s+verbinden$/i,
+  /^aktualisieren$/i,
+  /^neu\s+laden$/i,
+  /^erneut\s+versuchen$/i,
+  /^weiter$/i,
+  // es
+  /^iniciar\s+sesi[óo]n$/i,
+  /^volver\s+a\s+iniciar\s+sesi[óo]n$/i,
+  /^reconectar$/i,
+  /^actualizar$/i,
+  /^recargar$/i,
+  /^reintentar$/i,
+  /^continuar$/i,
+  // fr
+  /^se\s+connecter$/i,
+  /^se\s+reconnecter$/i,
+  /^reconnecter$/i,
+  /^actualiser$/i,
+  /^recharger$/i,
+  /^r[ée]essayer$/i,
+  /^continuer$/i,
+  // it
   /^accedi$/i,
   /^accedi\s+di\s+nuovo$/i,
   /^riconnetti$/i,
@@ -96,6 +147,11 @@ const SIGN_IN_CTA_PATTERNS: readonly RegExp[] = [
   /^ricarica$/i,
   /^riprova$/i,
   /^continua$/i,
+  // pt
+  /^entrar$/i,
+  /^iniciar\s+sess[ãa]o$/i,
+  /^tentar\s+novamente$/i,
+  /^recarregar$/i,
 ];
 
 const EXPLICIT_HANGUP_SELECTOR = [
@@ -122,18 +178,50 @@ const SCOPED_LEAVE_PATTERNS: readonly RegExp[] = [
   /^hang\s*up$/i,
   /^end\s*call$/i,
   /^leave\s*(call|meeting)$/i,
+  /^verlassen$/i,
+  /^auflegen$/i,
+  /^anruf\s*beenden$/i,
+  /^salir(\s+de\s+la\s+(llamada|reuni[óo]n))?$/i,
+  /^colgar$/i,
+  /^finalizar\s*llamada$/i,
+  /^quitter(\s+(l['’]appel|la\s+r[ée]union))?$/i,
+  /^raccrocher$/i,
   /^abbandona(\s+(chiamata|riunione))?$/i,
   /^riattacca$/i,
   /^termina\s*chiamata$/i,
+  /^sair(\s+da\s+(chamada|reuni[ãa]o))?$/i,
+  /^desligar$/i,
+  /^encerrar\s*chamada$/i,
 ];
 
 const UNAMBIGUOUS_HANGUP_PATTERNS: readonly RegExp[] = [
   /^hang\s*up$/i,
   /^end\s*call$/i,
   /^leave\s*(this\s*)?(call|meeting)$/i,
+  /^auflegen$/i,
+  /^anruf\s*beenden$/i,
+  /^besprechung\s*verlassen$/i,
+  /^colgar$/i,
+  /^finalizar\s*llamada$/i,
+  /^salir\s+de\s+la\s+(llamada|reuni[óo]n)$/i,
+  /^raccrocher$/i,
+  /^quitter\s+(l['’]appel|la\s+r[ée]union)$/i,
   /^riattacca$/i,
   /^termina\s*chiamata$/i,
   /^abbandona\s*(la\s*)?(chiamata|riunione)$/i,
+  /^desligar$/i,
+  /^encerrar\s*chamada$/i,
+  /^sair\s+da\s+(chamada|reuni[ãa]o)$/i,
+];
+
+const KMSI_BODY_CUE_PATTERNS: readonly RegExp[] = [
+  /stay\s+signed\s+in\?/i,
+  /angemeldet\s+bleiben\?/i,
+  /mantener\s+la\s+sesi[óo]n\s+iniciada/i,
+  /rester\s+connect[ée]/i,
+  /rimanere\s+conness/i,
+  /continuar\s+conectado/i,
+  /manter\s+sess[ãa]o\s+iniciada/i,
 ];
 
 const PREJOIN_OR_SETTINGS_SELECTOR = [
@@ -188,6 +276,11 @@ export function sanitizeHtmlSnapshot(rawHtml: string, maxLength = 1600): string 
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]')
     // Redact URL query parameters
     .replace(/(https?:\/\/[^\s"'<>?]+)\?[^\s"'<>]*/g, '$1?[REDACTED_QUERY]')
+    // Redact Skype / Teams user MRIs and UUIDs
+    .replace(/\b8:(?:orgid|live|teamsvisitor|acs):[A-Za-z0-9-]+/gi, '[REDACTED_MRI]')
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '[REDACTED_ID]')
+    // Redact middle-tier partition identifiers
+    .replace(/(\/api\/mt\/part\/)[^/"'\s<>]+/gi, '$1[REDACTED_REGION]')
     // Redact value="..." attributes
     .replace(/\bvalue="[^"]*"/gi, 'value="[REDACTED]"')
     // Collapse excess whitespace
@@ -201,6 +294,8 @@ export function redactDiagnosticUrl(url: string): string {
   try {
     const parsed = new URL(url);
     const cleanPath = parsed.pathname
+      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]')
+      .replace(/\b8:(?:orgid|live|teamsvisitor|acs):[^/?#]+/gi, '[REDACTED_MRI]')
       .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '[REDACTED_ID]')
       .replace(/(\/api\/mt\/part\/)[^/]+/i, '$1[REDACTED_REGION]')
       .replace(/(\/ep\/)[^/]+/i, '$1[REDACTED_EP]')
@@ -886,9 +981,10 @@ function handleEntraLoginAccountPicker(getConfig: () => SessionGuardConfig): () 
     // Handle Entra "Stay signed in?" (KMSI) confirmation after account selection
     if (!kmsiHandled) {
       const kmsiBtn = document.querySelector<HTMLInputElement | HTMLButtonElement>('#idSIButton9');
+      const bodyText = document.body?.textContent ?? '';
       const hasKmsiCue =
         Boolean(document.querySelector('#KmsiCheckboxField')) ||
-        /stay\s+signed\s+in\?|rimanere\s+conness/i.test(document.body?.textContent ?? '');
+        KMSI_BODY_CUE_PATTERNS.some((re) => re.test(bodyText));
       if (kmsiBtn && hasKmsiCue && isElementVisible(kmsiBtn) && !kmsiBtn.disabled) {
         kmsiHandled = true;
         if (config.captureDiagnostics) {
