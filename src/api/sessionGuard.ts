@@ -1,30 +1,184 @@
 import { gmGet, gmSet } from '../storage/gmBridge';
 import { getPilotStore, recordSessionDiagnostic } from '../storage/store';
-import type { SessionGuardConfig } from '../types';
+import type { SessionDiagnosticEvent, SessionGuardConfig } from '../types';
+import {
+  hasActiveMediaDeviceStream,
+  hasConfirmedRealCallMedia,
+  isFlightProxyHostname,
+  isGraphHostname,
+  isPresenceHostname,
+  isTeamsOriginHost,
+  parseHttpUrl,
+} from './interceptor';
 
 export const SESSION_RETRY_HISTORY_KEY = 'tsp_session_retry_history_v1';
 export const SESSION_PENDING_HANDOFF_KEY = 'tsp_session_handoff_ts_v1';
+export const SESSION_HANDOFF_CONSUMED_KEY = 'tsp_session_handoff_consumed_ts_v1';
+export const SESSION_LAST_STORM_RELOAD_KEY = 'tsp_session_storm_reload_ts_v1';
 
 const ONE_HOUR_MS = 3_600_000;
 const HANDOFF_VALIDITY_MS = 5 * 60_000;
+const AUTH_BURST_WINDOW_MS = 2 * 60_000;
+const CORE_REPEAT_WINDOW_MS = 10 * 60_000;
+const DEFAULT_STORM_GRACE_MS = 12_000;
+const DEFAULT_CALL_END_SETTLE_MS = 2_000;
+const STORM_RELOAD_COOLDOWN_MS = 120_000;
+
+export type AuthEndpointCategory =
+  | 'authz'
+  | 'cookie'
+  | 'registrar'
+  | 'presence'
+  | 'settings'
+  | 'flightproxy'
+  | 'teams-other'
+  | 'graph';
+
+export interface AuthEndpointClassification {
+  category: AuthEndpointCategory;
+  isCore: boolean;
+}
+
+export interface SessionGuardOptions {
+  isInRealCall?: () => boolean;
+  reloadPage?: () => void;
+  stormGraceMs?: number;
+  callEndSettleMs?: number;
+  now?: () => number;
+}
+
+interface PendingRecovery {
+  reason: 'timeout-dialog' | 'auth-storm';
+  detectedAt: number;
+  deferredLogged: boolean;
+}
+
+interface ActiveWatchHooks {
+  onAuthFailure: (url: string, status: number) => void;
+  onAuthSuccess: (url: string) => void;
+  onRealCallChange: (inCall: boolean) => void;
+}
+
+let activeWatchHooks: ActiveWatchHooks | null = null;
 
 const TIMEOUT_TEXT_PATTERNS: readonly RegExp[] = [
   /session\s+(has\s+)?expired/i,
-  /sign\s+in\s+again/i,
+  /session\s+(has\s+)?timed\s+out/i,
+  /sign\s+(back\s+)?in\s+again/i,
+  /re-?sign\s+in/i,
   /we\s+couldn['’]?t\s+sign\s+you\s+in/i,
   /need\s+to\s+sign\s+in/i,
+  /please\s+sign\s+in/i,
+  /you\s+(have\s+been\s+)?signed\s+out/i,
+  /log\s+in\s+again/i,
   /authentication\s+(expired|required)/i,
   /refresh\s+your\s+session/i,
+  /sessione\s+scaduta/i,
+  /accedi\s+di\s+nuovo/i,
+  /esegui\s+nuovamente\s+l['’]?accesso/i,
+  /non\s+[èe]\s+stato\s+possibile\s+accedere/i,
+  /autenticazione\s+(scaduta|richiesta)/i,
+  /aggiorna\s+la\s+sessione/i,
 ];
 
 const SIGN_IN_CTA_PATTERNS: readonly RegExp[] = [
   /^sign\s*in$/i,
-  /^sign\s*in\s*again$/i,
+  /^sign\s*(back\s*)?in\s*again$/i,
   /^reconnect$/i,
   /^refresh$/i,
+  /^reload$/i,
   /^try\s*again$/i,
   /^continue$/i,
+  /^accedi$/i,
+  /^accedi\s+di\s+nuovo$/i,
+  /^riconnetti$/i,
+  /^aggiorna$/i,
+  /^ricarica$/i,
+  /^riprova$/i,
+  /^continua$/i,
 ];
+
+const EXPLICIT_HANGUP_SELECTOR = [
+  'button[data-tid="hangup-main-btn"]',
+  'button[data-tid="hangup-button"]',
+  'button[data-tid="call-hangup"]',
+  'button[data-tid*="hangup"]',
+  'button#hangup-button',
+].join(', ');
+
+const CALL_TIMER_SELECTOR = '[data-tid="call-duration"], [data-tid="calling-timer"]';
+
+const CALL_CONTAINER_SELECTOR = [
+  '[data-tid*="calling-controls"]',
+  '[data-tid*="call-controls"]',
+  '[data-tid*="meeting-stage"]',
+  '[data-tid*="calling-screen"]',
+  '[data-tid*="topbar-calling"]',
+  '#calling-controls',
+].join(', ');
+
+const SCOPED_LEAVE_PATTERNS: readonly RegExp[] = [
+  /^leave$/i,
+  /^hang\s*up$/i,
+  /^end\s*call$/i,
+  /^leave\s*(call|meeting)$/i,
+  /^abbandona(\s+(chiamata|riunione))?$/i,
+  /^riattacca$/i,
+  /^termina\s*chiamata$/i,
+];
+
+const UNAMBIGUOUS_HANGUP_PATTERNS: readonly RegExp[] = [
+  /^hang\s*up$/i,
+  /^end\s*call$/i,
+  /^leave\s*(this\s*)?(call|meeting)$/i,
+  /^riattacca$/i,
+  /^termina\s*chiamata$/i,
+  /^abbandona\s*(la\s*)?(chiamata|riunione)$/i,
+];
+
+const PREJOIN_OR_SETTINGS_SELECTOR = [
+  '[data-tid="prejoin-join-button"]',
+  '[data-tid="prejoin-screen"]',
+  '[data-tid="device-settings"]',
+  '[data-tid="settings-dialog"]',
+].join(', ');
+
+const AUTH_DIALOG_CONTAINER_SELECTOR = [
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+  '[role="alert"]',
+  'dialog',
+  '[data-tid*="error"]',
+  '[data-tid*="auth"]',
+  '[data-tid*="signin"]',
+  '[data-tid*="reauth"]',
+  '[data-tid*="session"]',
+  '.fui-DialogSurface',
+  '.fui-MessageBar',
+].join(', ');
+
+const MFA_SELECTOR = [
+  '#idDiv_SAOTCAS_Description',
+  '#idTxtBx_SAOTCC_OTC',
+  '#idDiv_SAOTCS_Proofs',
+  'input[name="otc"]',
+].join(', ');
+
+function isElementVisible(el: HTMLElement): boolean {
+  if (el.hidden || el.getAttribute('aria-hidden') === 'true') {
+    return false;
+  }
+  if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
+    return false;
+  }
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+  }
+  return true;
+}
 
 export function sanitizeHtmlSnapshot(rawHtml: string, maxLength = 1600): string {
   const redacted = rawHtml
@@ -41,6 +195,143 @@ export function sanitizeHtmlSnapshot(rawHtml: string, maxLength = 1600): string 
     .trim();
 
   return redacted.length > maxLength ? `${redacted.slice(0, maxLength)}...` : redacted;
+}
+
+export function redactDiagnosticUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const cleanPath = parsed.pathname
+      .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '[REDACTED_ID]')
+      .replace(/(\/api\/mt\/part\/)[^/]+/i, '$1[REDACTED_REGION]')
+      .replace(/(\/ep\/)[^/]+/i, '$1[REDACTED_EP]')
+      .replace(/(\/conv\/)[^/]+/i, '$1[REDACTED_CONV]');
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return url.split('?')[0] ?? url;
+  }
+}
+
+export function classifyAuthEndpoint(url: string): AuthEndpointClassification | null {
+  const baseOrigin =
+    typeof window !== 'undefined' && window.location?.origin ? window.location.origin : undefined;
+  const parsed = parseHttpUrl(url, baseOrigin);
+  if (!parsed) {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const path = parsed.pathname.toLowerCase();
+
+  if (isGraphHostname(host)) {
+    return { category: 'graph', isCore: false };
+  }
+  if (isTeamsOriginHost(host) && path.includes('/api/authsvc/') && path.includes('/authz')) {
+    return { category: 'authz', isCore: true };
+  }
+  if (isTeamsOriginHost(host) && path.includes('/cookiev2')) {
+    return { category: 'cookie', isCore: true };
+  }
+  if (isTeamsOriginHost(host) && path.includes('/registrar/') && path.includes('/registrations')) {
+    return { category: 'registrar', isCore: true };
+  }
+  if (
+    isTeamsOriginHost(host) &&
+    (path.includes('/ups/') || isPresenceHostname(host)) &&
+    !path.includes('/reportmyactivity')
+  ) {
+    return { category: 'presence', isCore: true };
+  }
+  if (isTeamsOriginHost(host) && path.includes('/me/settings/')) {
+    return { category: 'settings', isCore: false };
+  }
+  if (isFlightProxyHostname(host)) {
+    return { category: 'flightproxy', isCore: false };
+  }
+  if (isTeamsOriginHost(host)) {
+    return { category: 'teams-other', isCore: false };
+  }
+  return null;
+}
+
+export function isTeamsAuthRedirectUrl(href: string): boolean {
+  const parsed = parseHttpUrl(href);
+  if (!parsed) {
+    return false;
+  }
+  for (const key of ['redirect_uri', 'ru', 'wreply', 'post_logout_redirect_uri']) {
+    const target = parsed.searchParams.get(key);
+    if (!target) {
+      continue;
+    }
+    const targetUrl = parseHttpUrl(target);
+    if (targetUrl && isTeamsOriginHost(targetUrl.hostname)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isOnPrejoinOrSettingsView(root: ParentNode): boolean {
+  const matches = root.querySelectorAll<HTMLElement>(PREJOIN_OR_SETTINGS_SELECTOR);
+  for (const el of matches) {
+    if (isElementVisible(el)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasActiveCallDomControls(root: ParentNode): boolean {
+  for (const el of root.querySelectorAll<HTMLElement>(EXPLICIT_HANGUP_SELECTOR)) {
+    if (isElementVisible(el)) {
+      return true;
+    }
+  }
+
+  for (const el of root.querySelectorAll<HTMLElement>(CALL_TIMER_SELECTOR)) {
+    if (isElementVisible(el)) {
+      return true;
+    }
+  }
+
+  for (const container of root.querySelectorAll<HTMLElement>(CALL_CONTAINER_SELECTOR)) {
+    if (!isElementVisible(container)) {
+      continue;
+    }
+    for (const btn of container.querySelectorAll<HTMLElement>('button, [role="button"]')) {
+      if (!isElementVisible(btn)) {
+        continue;
+      }
+      const label = (btn.getAttribute('aria-label') ?? btn.textContent ?? '').trim();
+      if (SCOPED_LEAVE_PATTERNS.some((re) => re.test(label))) {
+        return true;
+      }
+    }
+  }
+
+  for (const btn of root.querySelectorAll<HTMLElement>('button[aria-label]')) {
+    if (!isElementVisible(btn)) {
+      continue;
+    }
+    const label = (btn.getAttribute('aria-label') ?? '').trim();
+    if (UNAMBIGUOUS_HANGUP_PATTERNS.some((re) => re.test(label))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function isInRealConnectedCall(root: ParentNode = document, nowMs = Date.now()): boolean {
+  if (hasActiveCallDomControls(root)) {
+    return true;
+  }
+  if (hasConfirmedRealCallMedia(nowMs)) {
+    return true;
+  }
+  if (hasActiveMediaDeviceStream() && !isOnPrejoinOrSettingsView(root)) {
+    return true;
+  }
+  return false;
 }
 
 export function canAttemptAutoRecovery(
@@ -63,22 +354,25 @@ export function recordRecoveryAttempt(now = Date.now()): void {
   gmSet(SESSION_PENDING_HANDOFF_KEY, now);
 }
 
+function canReloadForAuthStorm(now: number): boolean {
+  const lastReloadAt = gmGet<number>(SESSION_LAST_STORM_RELOAD_KEY, 0);
+  if (!Number.isFinite(lastReloadAt) || lastReloadAt <= 0) {
+    return true;
+  }
+  return now - lastReloadAt >= STORM_RELOAD_COOLDOWN_MS;
+}
+
 export function findTeamsTimeoutAction(root: ParentNode): {
   dialog: HTMLElement;
-  button: HTMLButtonElement;
+  button: HTMLElement;
   matchedText: string;
 } | null {
-  const containers = root.querySelectorAll<HTMLElement>(
-    [
-      '[role="dialog"]',
-      '[role="alertdialog"]',
-      '[data-tid*="error"]',
-      '[data-tid*="auth"]',
-      '.fui-DialogSurface',
-    ].join(', '),
-  );
+  const containers = root.querySelectorAll<HTMLElement>(AUTH_DIALOG_CONTAINER_SELECTOR);
 
   for (const dialog of containers) {
+    if (!isElementVisible(dialog)) {
+      continue;
+    }
     const text = (dialog.textContent ?? '').trim();
     if (text.length === 0 || text.length > 1200) {
       continue;
@@ -88,13 +382,24 @@ export function findTeamsTimeoutAction(root: ParentNode): {
       continue;
     }
 
-    const buttons = dialog.querySelectorAll<HTMLButtonElement>('button');
-    for (const btn of buttons) {
-      const label = (btn.textContent ?? btn.getAttribute('aria-label') ?? '').trim();
-      if (SIGN_IN_CTA_PATTERNS.some((cta) => cta.test(label)) && !btn.disabled) {
+    const controls = dialog.querySelectorAll<HTMLElement>(
+      'button, a[role="button"], [role="button"]',
+    );
+    for (const ctrl of controls) {
+      if (!isElementVisible(ctrl)) {
+        continue;
+      }
+      const isDisabled =
+        (ctrl as HTMLButtonElement).disabled === true ||
+        ctrl.getAttribute('aria-disabled') === 'true';
+      if (isDisabled) {
+        continue;
+      }
+      const label = (ctrl.textContent ?? ctrl.getAttribute('aria-label') ?? '').trim();
+      if (SIGN_IN_CTA_PATTERNS.some((cta) => cta.test(label))) {
         return {
           dialog,
-          button: btn,
+          button: ctrl,
           matchedText: label,
         };
       }
@@ -104,18 +409,271 @@ export function findTeamsTimeoutAction(root: ParentNode): {
   return null;
 }
 
-function handleTeamsSessionWatch(getConfig: () => SessionGuardConfig): () => void {
+function captureVisibleAuthDiagnostics(root: ParentNode): string | undefined {
+  for (const el of root.querySelectorAll<HTMLElement>(AUTH_DIALOG_CONTAINER_SELECTOR)) {
+    if (!isElementVisible(el)) {
+      continue;
+    }
+    const text = (el.textContent ?? '').trim();
+    if (text.length > 0 && text.length <= 1200) {
+      return sanitizeHtmlSnapshot(el.outerHTML);
+    }
+  }
+  return undefined;
+}
+
+function handleTeamsSessionWatch(
+  getConfig: () => SessionGuardConfig,
+  options: SessionGuardOptions = {},
+): () => void {
+  const nowFn = options.now ?? Date.now;
+  const isInCallFn = options.isInRealCall ?? (() => isInRealConnectedCall(document, nowFn()));
+  const reloadFn = options.reloadPage ?? (() => window.location.reload());
+  const stormGraceMs = options.stormGraceMs ?? DEFAULT_STORM_GRACE_MS;
+  const callEndSettleMs = options.callEndSettleMs ?? DEFAULT_CALL_END_SETTLE_MS;
+
   let cooldownUntil = 0;
   let clickTimerId: number | null = null;
+  let stormTimerId: number | null = null;
+  let callEndTimerId: number | null = null;
+  let pendingRecovery: PendingRecovery | null = null;
 
-  const inspectDom = (): void => {
-    const now = Date.now();
-    if (now < cooldownUntil) {
+  const failureTimestamps: Array<{ ts: number; category: AuthEndpointCategory; isCore: boolean }> =
+    [];
+  const failingCoreCategories = new Map<AuthEndpointCategory, number>();
+
+  const clearTimer = (id: number | null): null => {
+    if (id !== null) {
+      window.clearTimeout(id);
+    }
+    return null;
+  };
+
+  const pruneFailures = (now: number): void => {
+    const cutoff = now - CORE_REPEAT_WINDOW_MS;
+    while (failureTimestamps.length > 0 && (failureTimestamps[0]?.ts ?? 0) < cutoff) {
+      failureTimestamps.shift();
+    }
+    for (const [cat, ts] of failingCoreCategories.entries()) {
+      if (now - ts > CORE_REPEAT_WINDOW_MS) {
+        failingCoreCategories.delete(cat);
+      }
+    }
+  };
+
+  const hasSustainedCoreAuthFailure = (now: number): boolean => {
+    pruneFailures(now);
+    if (failingCoreCategories.size === 0) {
+      return false;
+    }
+    const burstCutoff = now - AUTH_BURST_WINDOW_MS;
+    const recentBurstCount = failureTimestamps.filter((item) => item.ts >= burstCutoff).length;
+    if (recentBurstCount >= 2) {
+      return true;
+    }
+    for (const [cat] of failingCoreCategories.entries()) {
+      const catRepeats = failureTimestamps.filter((item) => item.category === cat).length;
+      if (catRepeats >= 2) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const logDiag = (
+    event: SessionDiagnosticEvent,
+    summary: string,
+    sanitizedHtml?: string,
+  ): void => {
+    const config = getConfig();
+    if (!config.captureDiagnostics) {
+      return;
+    }
+    recordSessionDiagnostic({
+      timestamp: nowFn(),
+      host: window.location.hostname,
+      event,
+      summary,
+      ...(sanitizedHtml ? { sanitizedHtml } : {}),
+    });
+  };
+
+  const deferForActiveCall = (reason: PendingRecovery['reason'], detail: string): void => {
+    const now = nowFn();
+    if (!pendingRecovery) {
+      pendingRecovery = { reason, detectedAt: now, deferredLogged: false };
+    } else if (reason === 'timeout-dialog') {
+      pendingRecovery.reason = 'timeout-dialog';
+    }
+    if (!pendingRecovery.deferredLogged) {
+      pendingRecovery.deferredLogged = true;
+      logDiag('deferred-during-call', detail);
+    }
+    clickTimerId = clearTimer(clickTimerId);
+    stormTimerId = clearTimer(stormTimerId);
+    callEndTimerId = clearTimer(callEndTimerId);
+  };
+
+  const triggerStormReload = (): void => {
+    const now = nowFn();
+    const config = getConfig();
+    if (!config.autoRecoverSession) {
+      return;
+    }
+    if (isInCallFn()) {
+      deferForActiveCall(
+        'auth-storm',
+        'Auth 401 failure detected during active call - deferring reload until call ends',
+      );
       return;
     }
 
+    const found = findTeamsTimeoutAction(document);
+    if (found) {
+      executeModalClick(found);
+      return;
+    }
+
+    if (!hasSustainedCoreAuthFailure(now)) {
+      pendingRecovery = null;
+      return;
+    }
+
+    if (!canReloadForAuthStorm(now)) {
+      return;
+    }
+
+    const budget = canAttemptAutoRecovery(config.maxAutoRetriesPerHour, now);
+    if (!budget.allowed) {
+      logDiag(
+        'loop-guard-paused',
+        `Paused auto sign-in after ${budget.attemptsLastHour} attempts in the past hour`,
+      );
+      pendingRecovery = null;
+      return;
+    }
+
+    pendingRecovery = null;
+    recordRecoveryAttempt(now);
+    gmSet(SESSION_LAST_STORM_RELOAD_KEY, now);
+    logDiag(
+      'auth-storm-reload',
+      'Reloading Teams after sustained core HTTP 401 failures (no active call)',
+      captureVisibleAuthDiagnostics(document),
+    );
+    reloadFn();
+  };
+
+  const executeModalClick = (
+    found: NonNullable<ReturnType<typeof findTeamsTimeoutAction>>,
+  ): void => {
+    const now = nowFn();
+    const config = getConfig();
+    if (!config.autoRecoverSession) {
+      return;
+    }
+    if (isInCallFn()) {
+      deferForActiveCall(
+        'timeout-dialog',
+        `Session modal "${found.matchedText}" seen during active call - waiting until call ends`,
+      );
+      return;
+    }
+
+    const budget = canAttemptAutoRecovery(config.maxAutoRetriesPerHour, now);
+    if (!budget.allowed) {
+      logDiag(
+        'loop-guard-paused',
+        `Paused auto sign-in after ${budget.attemptsLastHour} attempts in the past hour`,
+      );
+      pendingRecovery = null;
+      return;
+    }
+
+    cooldownUntil = now + 15_000;
+    recordRecoveryAttempt(now);
+    pendingRecovery = null;
+    stormTimerId = clearTimer(stormTimerId);
+    clickTimerId = clearTimer(clickTimerId);
+    clickTimerId = window.setTimeout(() => {
+      clickTimerId = null;
+      const latestConfig = getConfig();
+      if (!latestConfig.autoRecoverSession) {
+        return;
+      }
+      if (isInCallFn()) {
+        deferForActiveCall(
+          'timeout-dialog',
+          'Call became active before clicking sign-in - deferring until call ends',
+        );
+        return;
+      }
+      const isDisabled =
+        (found.button as HTMLButtonElement).disabled === true ||
+        found.button.getAttribute('aria-disabled') === 'true';
+      if (!found.button.isConnected || isDisabled) {
+        return;
+      }
+      logDiag(
+        'auto-click-triggered',
+        `Clicked "${found.matchedText}" button on Teams session modal`,
+      );
+      found.button.click();
+    }, 1200);
+  };
+
+  const resumePendingAfterCallEnds = (): void => {
+    if (!pendingRecovery) {
+      return;
+    }
+    if (isInCallFn()) {
+      callEndTimerId = clearTimer(callEndTimerId);
+      return;
+    }
+    if (callEndTimerId !== null) {
+      return;
+    }
+    callEndTimerId = window.setTimeout(() => {
+      callEndTimerId = null;
+      if (!pendingRecovery) {
+        return;
+      }
+      if (isInCallFn()) {
+        return;
+      }
+      const config = getConfig();
+      if (!config.autoRecoverSession) {
+        pendingRecovery = null;
+        return;
+      }
+      const found = findTeamsTimeoutAction(document);
+      if (found) {
+        logDiag('deferred-recovery-resumed', 'Call finished - resuming session modal sign-in');
+        executeModalClick(found);
+        return;
+      }
+      if (pendingRecovery.reason === 'auth-storm' && hasSustainedCoreAuthFailure(nowFn())) {
+        logDiag('deferred-recovery-resumed', 'Call finished - resuming auth-storm recovery reload');
+        triggerStormReload();
+        return;
+      }
+      logDiag('auth-storm-recovered', 'Pending session recovery cleared after call ended');
+      pendingRecovery = null;
+    }, callEndSettleMs);
+  };
+
+  const inspectDom = (): void => {
+    const now = nowFn();
     const config = getConfig();
     if (!config.autoRecoverSession && !config.captureDiagnostics) {
+      return;
+    }
+
+    if (pendingRecovery && !isInCallFn()) {
+      resumePendingAfterCallEnds();
+    }
+
+    if (now < cooldownUntil) {
       return;
     }
 
@@ -125,57 +683,118 @@ function handleTeamsSessionWatch(getConfig: () => SessionGuardConfig): () => voi
     }
 
     cooldownUntil = now + 15_000;
-    const host = window.location.hostname;
-
-    if (config.captureDiagnostics) {
-      recordSessionDiagnostic({
-        timestamp: now,
-        host,
-        event: 'timeout-dialog-detected',
-        summary: `Detected Teams timeout modal with CTA "${found.matchedText}"`,
-        sanitizedHtml: sanitizeHtmlSnapshot(found.dialog.outerHTML),
-      });
-    }
+    logDiag(
+      'timeout-dialog-detected',
+      `Detected Teams timeout modal with CTA "${found.matchedText}"`,
+      sanitizeHtmlSnapshot(found.dialog.outerHTML),
+    );
 
     if (!config.autoRecoverSession) {
       return;
     }
 
-    const budget = canAttemptAutoRecovery(config.maxAutoRetriesPerHour, now);
-    if (!budget.allowed) {
-      if (config.captureDiagnostics) {
-        recordSessionDiagnostic({
-          timestamp: now,
-          host,
-          event: 'loop-guard-paused',
-          summary: `Paused auto sign-in after ${budget.attemptsLastHour} attempts in the past hour`,
-        });
-      }
+    if (isInCallFn()) {
+      deferForActiveCall(
+        'timeout-dialog',
+        `Session modal "${found.matchedText}" seen during active call - waiting until call ends`,
+      );
       return;
     }
 
-    recordRecoveryAttempt(now);
-    clickTimerId = window.setTimeout(() => {
-      clickTimerId = null;
-      const latestConfig = getConfig();
-      if (!latestConfig.autoRecoverSession || !found.button.isConnected || found.button.disabled) {
-        return;
-      }
-      if (latestConfig.captureDiagnostics) {
-        recordSessionDiagnostic({
-          timestamp: Date.now(),
-          host,
-          event: 'auto-click-triggered',
-          summary: `Clicked "${found.matchedText}" button on Teams session modal`,
-        });
-      }
-      found.button.click();
-    }, 1200);
+    executeModalClick(found);
   };
 
-  const intervalId = window.setInterval(inspectDom, 4000);
-  let observer: MutationObserver | null = null;
+  const handleAuthFailure = (url: string, status: number): void => {
+    const now = nowFn();
+    const cls = classifyAuthEndpoint(url);
+    if (!cls || cls.category === 'graph' || status !== 401) {
+      return;
+    }
 
+    pruneFailures(now);
+    failureTimestamps.push({ ts: now, category: cls.category, isCore: cls.isCore });
+    if (cls.isCore) {
+      failingCoreCategories.set(cls.category, now);
+    }
+
+    const config = getConfig();
+    if (!config.autoRecoverSession || !hasSustainedCoreAuthFailure(now)) {
+      return;
+    }
+
+    if (isInCallFn()) {
+      deferForActiveCall(
+        'auth-storm',
+        'Auth 401 failure detected during active call - deferring reload until call ends',
+      );
+      return;
+    }
+
+    if (!pendingRecovery) {
+      pendingRecovery = { reason: 'auth-storm', detectedAt: now, deferredLogged: false };
+      logDiag(
+        'auth-storm-detected',
+        `Sustained HTTP 401 across Teams auth endpoint(s): ${cls.category}`,
+      );
+    }
+
+    if (stormTimerId === null) {
+      stormTimerId = window.setTimeout(() => {
+        stormTimerId = null;
+        triggerStormReload();
+      }, stormGraceMs);
+    }
+  };
+
+  const handleAuthSuccess = (url: string): void => {
+    const cls = classifyAuthEndpoint(url);
+    if (!cls || cls.category === 'graph') {
+      return;
+    }
+    failingCoreCategories.delete(cls.category);
+    if (failingCoreCategories.size === 0) {
+      failureTimestamps.length = 0;
+      stormTimerId = clearTimer(stormTimerId);
+      if (pendingRecovery?.reason === 'auth-storm') {
+        logDiag('auth-storm-recovered', `Teams recovered auth on ${cls.category}`);
+        pendingRecovery = null;
+        callEndTimerId = clearTimer(callEndTimerId);
+      }
+    }
+  };
+
+  const handleRealCallChange = (inCall: boolean): void => {
+    if (inCall) {
+      callEndTimerId = clearTimer(callEndTimerId);
+      if (clickTimerId !== null || stormTimerId !== null) {
+        const reason: PendingRecovery['reason'] =
+          clickTimerId !== null ? 'timeout-dialog' : 'auth-storm';
+        deferForActiveCall(
+          reason,
+          'Active call started - pausing pending session recovery until call ends',
+        );
+      }
+      return;
+    }
+    if (pendingRecovery) {
+      resumePendingAfterCallEnds();
+    }
+  };
+
+  activeWatchHooks = {
+    onAuthFailure: handleAuthFailure,
+    onAuthSuccess: handleAuthSuccess,
+    onRealCallChange: handleRealCallChange,
+  };
+
+  const intervalId = window.setInterval(() => {
+    if (pendingRecovery && !isInCallFn()) {
+      resumePendingAfterCallEnds();
+    }
+    inspectDom();
+  }, 2000);
+
+  let observer: MutationObserver | null = null;
   const attachObserver = (): void => {
     if (!document.documentElement || observer) {
       return;
@@ -199,53 +818,99 @@ function handleTeamsSessionWatch(getConfig: () => SessionGuardConfig): () => voi
 
   return () => {
     window.clearInterval(intervalId);
-    if (clickTimerId !== null) {
-      window.clearTimeout(clickTimerId);
-      clickTimerId = null;
-    }
+    clickTimerId = clearTimer(clickTimerId);
+    stormTimerId = clearTimer(stormTimerId);
+    callEndTimerId = clearTimer(callEndTimerId);
     if (domReadyAttached) {
       document.removeEventListener('DOMContentLoaded', attachObserver);
     }
     observer?.disconnect();
+    if (activeWatchHooks?.onAuthFailure === handleAuthFailure) {
+      activeWatchHooks = null;
+    }
   };
 }
 
 function handleEntraLoginAccountPicker(getConfig: () => SessionGuardConfig): () => void {
   const handoffTs = gmGet<number>(SESSION_PENDING_HANDOFF_KEY, 0);
-  const fromTeamsReferrer = document.referrer.includes('teams.');
+  const referrerUrl = parseHttpUrl(document.referrer);
+  const fromTeamsReferrer = referrerUrl !== null && isTeamsOriginHost(referrerUrl.hostname);
+  const fromTeamsRedirect = isTeamsAuthRedirectUrl(window.location.href);
   const recentHandoff = Date.now() - handoffTs < HANDOFF_VALIDITY_MS;
 
-  if (!fromTeamsReferrer && !recentHandoff) {
+  if (!fromTeamsReferrer && !fromTeamsRedirect && !recentHandoff) {
     return () => {};
   }
 
-  let handled = false;
+  let tileHandled = false;
+  let kmsiHandled = false;
   let clickTimerId: number | null = null;
 
-  const tryPickAccount = (): void => {
-    if (handled) {
-      return;
+  const hasPasswordOrMfaPrompt = (): boolean => {
+    const visiblePassword = document.querySelector<HTMLInputElement>(
+      'input[type="password"]:not([aria-hidden="true"])',
+    );
+    if (visiblePassword && isElementVisible(visiblePassword)) {
+      return true;
     }
+    return Boolean(document.querySelector(MFA_SELECTOR));
+  };
+
+  const reserveEntraStep = (): boolean => {
+    const now = Date.now();
+    const consumedTs = gmGet<number>(SESSION_HANDOFF_CONSUMED_KEY, 0);
+    // Avoid double-counting the initial Entra pick belonging to a fresh Teams handoff
+    if (recentHandoff && consumedTs !== handoffTs) {
+      gmSet(SESSION_HANDOFF_CONSUMED_KEY, handoffTs);
+      return true;
+    }
+    const config = getConfig();
+    const budget = canAttemptAutoRecovery(config.maxAutoRetriesPerHour, now);
+    if (!budget.allowed) {
+      return false;
+    }
+    recordRecoveryAttempt(now);
+    return true;
+  };
+
+  const tryPickAccountOrKmsi = (): void => {
     const config = getConfig();
     if (!config.autoRecoverSession) {
       return;
     }
 
-    // Never click if a visible password input or MFA prompt is present
-    const visiblePassword = document.querySelector<HTMLInputElement>(
-      'input[type="password"]:not([aria-hidden="true"])',
-    );
-    if (visiblePassword && visiblePassword.getClientRects().length > 0) {
-      const style = window.getComputedStyle(visiblePassword);
-      if (style.display !== 'none' && style.visibility !== 'hidden') {
+    if (hasPasswordOrMfaPrompt()) {
+      return;
+    }
+
+    // Handle Entra "Stay signed in?" (KMSI) confirmation after account selection
+    if (!kmsiHandled) {
+      const kmsiBtn = document.querySelector<HTMLInputElement | HTMLButtonElement>('#idSIButton9');
+      const hasKmsiCue =
+        Boolean(document.querySelector('#KmsiCheckboxField')) ||
+        /stay\s+signed\s+in\?|rimanere\s+conness/i.test(document.body?.textContent ?? '');
+      if (kmsiBtn && hasKmsiCue && isElementVisible(kmsiBtn) && !kmsiBtn.disabled) {
+        kmsiHandled = true;
+        if (config.captureDiagnostics) {
+          recordSessionDiagnostic({
+            timestamp: Date.now(),
+            host: window.location.hostname,
+            event: 'entra-kmsi-confirmed',
+            summary: 'Confirmed Entra "Stay signed in?" prompt to resume Teams session',
+          });
+        }
+        clickTimerId = window.setTimeout(() => {
+          clickTimerId = null;
+          if (!getConfig().autoRecoverSession || hasPasswordOrMfaPrompt() || !kmsiBtn.isConnected) {
+            return;
+          }
+          kmsiBtn.click();
+        }, 700);
         return;
       }
     }
-    if (
-      document.querySelector(
-        '#idDiv_SAOTCAS_Description, #idTxtBx_SAOTCC_OTC, #idDiv_SAOTCS_Proofs, input[name="otc"]',
-      )
-    ) {
+
+    if (tileHandled) {
       return;
     }
 
@@ -275,17 +940,11 @@ function handleEntraLoginAccountPicker(getConfig: () => SessionGuardConfig): () 
       targetTile = tiles[0] ?? null;
     }
 
-    if (!targetTile) {
+    if (!targetTile || !reserveEntraStep()) {
       return;
     }
 
-    const budget = canAttemptAutoRecovery(config.maxAutoRetriesPerHour);
-    if (!budget.allowed) {
-      return;
-    }
-
-    handled = true;
-    recordRecoveryAttempt();
+    tileHandled = true;
     if (config.captureDiagnostics) {
       recordSessionDiagnostic({
         timestamp: Date.now(),
@@ -298,14 +957,14 @@ function handleEntraLoginAccountPicker(getConfig: () => SessionGuardConfig): () 
 
     clickTimerId = window.setTimeout(() => {
       clickTimerId = null;
-      if (!getConfig().autoRecoverSession || !targetTile?.isConnected) {
+      if (!getConfig().autoRecoverSession || hasPasswordOrMfaPrompt() || !targetTile?.isConnected) {
         return;
       }
       targetTile.click();
     }, 900);
   };
 
-  const timer = window.setInterval(tryPickAccount, 1500);
+  const timer = window.setInterval(tryPickAccountOrKmsi, 1500);
   return () => {
     window.clearInterval(timer);
     if (clickTimerId !== null) {
@@ -315,7 +974,7 @@ function handleEntraLoginAccountPicker(getConfig: () => SessionGuardConfig): () 
   };
 }
 
-export function startSessionGuard(): () => void {
+export function startSessionGuard(options: SessionGuardOptions = {}): () => void {
   const store = getPilotStore();
   const getConfig = () => store.getState().sessionGuard;
   const host = window.location.hostname;
@@ -323,28 +982,27 @@ export function startSessionGuard(): () => void {
   if (host === 'login.microsoftonline.com') {
     return handleEntraLoginAccountPicker(getConfig);
   }
-  return handleTeamsSessionWatch(getConfig);
+  return handleTeamsSessionWatch(getConfig, options);
 }
 
 export function notifyHttpAuthFailure(url: string, status: number): void {
   const store = getPilotStore();
   const { captureDiagnostics } = store.getState().sessionGuard;
-  if (!captureDiagnostics) {
-    return;
+  if (captureDiagnostics) {
+    recordSessionDiagnostic({
+      timestamp: Date.now(),
+      host: window.location.hostname,
+      event: 'http-401',
+      summary: `HTTP ${status} observed on ${redactDiagnosticUrl(url)}`,
+    });
   }
+  activeWatchHooks?.onAuthFailure(url, status);
+}
 
-  let cleanPath = url;
-  try {
-    const parsed = new URL(url);
-    cleanPath = `${parsed.origin}${parsed.pathname}`;
-  } catch {
-    // Keep raw string if relative
-  }
+export function notifyHttpAuthSuccess(url: string): void {
+  activeWatchHooks?.onAuthSuccess(url);
+}
 
-  recordSessionDiagnostic({
-    timestamp: Date.now(),
-    host: window.location.hostname,
-    event: 'http-401',
-    summary: `HTTP ${status} observed on ${cleanPath}`,
-  });
+export function notifyRealCallStateChange(inCall: boolean): void {
+  activeWatchHooks?.onRealCallChange(inCall);
 }

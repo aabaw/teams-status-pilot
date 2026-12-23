@@ -1717,7 +1717,7 @@ export class PilotWidget {
 
     const recoverRow = this.createCheckboxRow(
       'Auto re-sign-in on 24h timeout',
-      'Click session-expired prompts and remembered Entra tile automatically',
+      'Recover expired sessions and Entra sign-in (waits if in a live call)',
       state.sessionGuard.autoRecoverSession,
       (checked) => this.store.updateSessionGuard({ autoRecoverSession: checked }),
     );

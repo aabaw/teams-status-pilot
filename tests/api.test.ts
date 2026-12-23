@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   derivePresenceBaseUrl,
+  discoverRegionFromPerformanceEntries,
+  extractRegionHintFromUrl,
   extractTokenFromStorageValue,
+  getRegionalUpsProbeOrder,
+  isGraphUrl,
+  isTeamsUrl,
   scanStorageForPresenceToken,
   scorePresenceJwt,
   setCapturedAuthForTests,
@@ -16,8 +21,18 @@ import {
 } from '../src/api/presenceClient';
 import {
   canAttemptAutoRecovery,
+  classifyAuthEndpoint,
+  findTeamsTimeoutAction,
+  hasActiveCallDomControls,
+  isInRealConnectedCall,
+  isTeamsAuthRedirectUrl,
+  notifyHttpAuthFailure,
+  notifyHttpAuthSuccess,
+  notifyRealCallStateChange,
   recordRecoveryAttempt,
+  redactDiagnosticUrl,
   sanitizeHtmlSnapshot,
+  startSessionGuard,
 } from '../src/api/sessionGuard';
 import { normalizeTimeString, parseWorkHoursPayload } from '../src/api/workHoursSync';
 import { resetMemoryStoreForTests } from '../src/storage/gmBridge';
@@ -136,6 +151,165 @@ describe('sessionGuard helpers', () => {
     const afterHour = canAttemptAutoRecovery(2, base + 3_605_000);
     expect(afterHour.allowed).toBe(true);
   });
+
+  it('classifies auth endpoints, redacts IDs/regions, and checks Entra redirects', () => {
+    const sampleUserId = '00000000-0000-4000-8000-000000000001';
+    const authzUrl = 'https://teams.microsoft.com/api/authsvc/v1.0/authz';
+    const cookieUrl = `https://teams.cloud.microsoft/api/mt/part/region-01/beta/users/${sampleUserId}/cookiev2`;
+    const regUrl = 'https://teams.cloud.microsoft/registrar/prod/V2/registrations';
+    const fpUrl = 'https://api.flightproxy.teams.microsoft.com/api/v2/ep/node-01/conv/sample-id';
+    const graphUrl = 'https://graph.microsoft.com/v1.0/me/calendarView';
+
+    expect(classifyAuthEndpoint(authzUrl)).toEqual({ category: 'authz', isCore: true });
+    expect(classifyAuthEndpoint(cookieUrl)).toEqual({ category: 'cookie', isCore: true });
+    expect(classifyAuthEndpoint(regUrl)).toEqual({ category: 'registrar', isCore: true });
+    expect(classifyAuthEndpoint(fpUrl)).toEqual({ category: 'flightproxy', isCore: false });
+    expect(classifyAuthEndpoint(graphUrl)).toEqual({ category: 'graph', isCore: false });
+
+    expect(redactDiagnosticUrl(`${cookieUrl}?x=1`)).toBe(
+      'https://teams.cloud.microsoft/api/mt/part/[REDACTED_REGION]' +
+        '/beta/users/[REDACTED_ID]/cookiev2',
+    );
+    expect(redactDiagnosticUrl(fpUrl)).toBe(
+      'https://api.flightproxy.teams.microsoft.com/api/v2/ep/[REDACTED_EP]/conv/[REDACTED_CONV]',
+    );
+
+    const goodRedirect =
+      'https://login.microsoftonline.com/common/oauth2/v2.0/authorize' +
+      '?redirect_uri=https%3A%2F%2Fteams.cloud.microsoft%2Fv2%2F';
+    const badRedirect =
+      'https://login.microsoftonline.com/common/oauth2/v2.0/authorize' +
+      '?redirect_uri=https%3A%2F%2Fevil.example%2Fteams.cloud.microsoft';
+    expect(isTeamsAuthRedirectUrl(goodRedirect)).toBe(true);
+    expect(isTeamsAuthRedirectUrl(badRedirect)).toBe(false);
+  });
+
+  it('matches EN/IT timeout dialogs and detects real connected call DOM controls', () => {
+    const makeEl = (opts: {
+      tagName?: string;
+      text?: string;
+      attrs?: Record<string, string>;
+      hidden?: boolean;
+      disabled?: boolean;
+      children?: Record<string, HTMLElement[]>;
+    }) => {
+      const attrs = opts.attrs ?? {};
+      const el = {
+        tagName: opts.tagName ?? 'DIV',
+        textContent: opts.text ?? '',
+        hidden: opts.hidden ?? false,
+        disabled: opts.disabled ?? false,
+        isConnected: true,
+        outerHTML: `<div role="dialog">${opts.text ?? ''}</div>`,
+        getAttribute: (k: string) => attrs[k] ?? null,
+        getClientRects: () => [{ width: 100, height: 32 }],
+        click: vi.fn(),
+        querySelectorAll: (selector: string) => opts.children?.[selector] ?? [],
+      };
+      return el as unknown as HTMLElement;
+    };
+
+    const itaBtn = makeEl({ tagName: 'BUTTON', text: 'Accedi di nuovo' });
+    const itaDialog = makeEl({
+      text: 'Sessione scaduta. Esegui nuovamente l’accesso.',
+      children: {
+        'button, a[role="button"], [role="button"]': [itaBtn],
+      },
+    });
+    const fakeDocWithModal = {
+      querySelectorAll: (sel: string) => (sel.includes('[role="dialog"]') ? [itaDialog] : []),
+    } as unknown as ParentNode;
+    expect(findTeamsTimeoutAction(fakeDocWithModal)?.matchedText).toBe('Accedi di nuovo');
+
+    const idleDoc = {
+      querySelectorAll: () => [],
+    } as unknown as ParentNode;
+    expect(hasActiveCallDomControls(idleDoc)).toBe(false);
+    expect(isInRealConnectedCall(idleDoc)).toBe(false);
+
+    const hangupBtn = makeEl({ tagName: 'BUTTON', attrs: { 'data-tid': 'hangup-main-btn' } });
+    const inCallDoc = {
+      querySelectorAll: (sel: string) => (sel.includes('hangup-main-btn') ? [hangupBtn] : []),
+    } as unknown as ParentNode;
+    expect(hasActiveCallDomControls(inCallDoc)).toBe(true);
+    expect(isInRealConnectedCall(inCallDoc)).toBe(true);
+  });
+
+  it('defers auth-storm reload during a real call and resumes when the call ends', () => {
+    vi.useFakeTimers();
+    const globalObj = globalThis as Record<string, unknown>;
+    const origWin = globalObj.window;
+    const origDoc = globalObj.document;
+    const origMo = globalObj.MutationObserver;
+
+    try {
+      let inCall = true;
+      let reloads = 0;
+      const now = 1_798_014_065_000;
+
+      const fakeWin = {
+        location: { hostname: 'teams.cloud.microsoft', href: 'https://teams.cloud.microsoft/' },
+        setTimeout: globalThis.setTimeout.bind(globalThis),
+        clearTimeout: globalThis.clearTimeout.bind(globalThis),
+        setInterval: globalThis.setInterval.bind(globalThis),
+        clearInterval: globalThis.clearInterval.bind(globalThis),
+      };
+      const fakeDoc = {
+        readyState: 'complete',
+        documentElement: null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+      class FakeMo {
+        observe(): void {}
+        disconnect(): void {}
+      }
+
+      globalObj.window = fakeWin;
+      globalObj.document = fakeDoc;
+      globalObj.MutationObserver = FakeMo;
+
+      const stop = startSessionGuard({
+        isInRealCall: () => inCall,
+        reloadPage: () => {
+          reloads += 1;
+        },
+        stormGraceMs: 5_000,
+        callEndSettleMs: 1_000,
+        now: () => now,
+      });
+
+      const sampleUserId = '00000000-0000-4000-8000-000000000001';
+      const settingsUrl =
+        'https://teams.cloud.microsoft/api/mt/part/region-01/beta/me/settings/meetingConfiguration';
+      const cookieUrl = `https://teams.cloud.microsoft/api/mt/part/region-01/beta/users/${sampleUserId}/cookiev2`;
+      const authzUrl = 'https://teams.microsoft.com/api/authsvc/v1.0/authz';
+
+      notifyHttpAuthFailure(settingsUrl, 401);
+      notifyHttpAuthFailure(cookieUrl, 401);
+      notifyHttpAuthFailure(authzUrl, 401);
+
+      vi.advanceTimersByTime(20_000);
+      expect(reloads).toBe(0);
+
+      // Unrelated settings recovery must NOT cancel failing cookie/authz storm
+      notifyHttpAuthSuccess(settingsUrl);
+
+      // Call finishes -> recovery triggers right after settle window
+      inCall = false;
+      notifyRealCallStateChange(false);
+      vi.advanceTimersByTime(1_500);
+      expect(reloads).toBe(1);
+
+      stop();
+    } finally {
+      globalObj.window = origWin;
+      globalObj.document = origDoc;
+      globalObj.MutationObserver = origMo;
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('presenceClient and multi-source token discovery', () => {
@@ -147,13 +321,61 @@ describe('presenceClient and multi-source token discovery', () => {
     });
   });
 
-  it('extracts regional /ups/<region> base URLs from Teams v2 requests', () => {
+  it('derives /ups/<region> base URLs and discovers regions from runtime URLs', () => {
     expect(
       derivePresenceBaseUrl('https://teams.cloud.microsoft/ups/emea/v1/me/forceavailability/'),
     ).toBe('https://teams.cloud.microsoft/ups/emea');
     expect(
       derivePresenceBaseUrl('https://teams.cloud.microsoft/ups/amer/v1/me/reportmyactivity/'),
     ).toBe('https://teams.cloud.microsoft/ups/amer');
+    expect(
+      derivePresenceBaseUrl('https://gov.teams.microsoft.us/ups/gcc/v1/me/forceavailability/'),
+    ).toBe('https://gov.teams.microsoft.us/ups/gcc');
+
+    expect(
+      extractRegionHintFromUrl(
+        'https://teams.cloud.microsoft/api/mt/part/apac-01/beta/me/settings/meetingConfiguration',
+      ),
+    ).toBe('apac');
+    expect(
+      extractRegionHintFromUrl('https://teams.cloud.microsoft/ups/amer/v1/me/forceavailability/'),
+    ).toBe('amer');
+
+    expect(
+      discoverRegionFromPerformanceEntries([
+        { name: 'https://evil.example/ups/fake/v1/me/forceavailability/' },
+        {
+          name: 'https://teams.cloud.microsoft/api/mt/part/apac-01/beta/me/settings/general',
+        },
+      ]),
+    ).toBe('apac');
+    expect(
+      discoverRegionFromPerformanceEntries([
+        { name: 'https://teams.cloud.microsoft/ups/amer/v1/me/presence' },
+      ]),
+    ).toBe('amer');
+  });
+
+  it('rejects spoofed URLs containing Microsoft domains in path, query, or userinfo', () => {
+    const spoofGraph = 'https://evil.example/?next=https://graph.microsoft.com/v1.0/me';
+    const spoofGraphSub = 'https://graph.microsoft.com.evil.example/v1.0/me';
+    const spoofTeams = 'https://teams.cloud.microsoft@evil.example/api/authsvc/v1.0/authz';
+    const spoofTeamsPath = 'https://evil.example/teams.cloud.microsoft/ups/emea/v1/me/presence';
+
+    expect(isGraphUrl(spoofGraph)).toBe(false);
+    expect(isGraphUrl(spoofGraphSub)).toBe(false);
+    expect(isGraphUrl('https://graph.microsoft.com/v1.0/me')).toBe(true);
+    expect(isGraphUrl('https://graph.microsoft.us/v1.0/me')).toBe(true);
+
+    expect(isTeamsUrl(spoofTeams)).toBe(false);
+    expect(isTeamsUrl(spoofTeamsPath)).toBe(false);
+    expect(isTeamsUrl('https://teams.cloud.microsoft/api/authsvc/v1.0/authz')).toBe(true);
+
+    expect(classifyAuthEndpoint(spoofGraph)).toBeNull();
+    expect(classifyAuthEndpoint(spoofGraphSub)).toBeNull();
+    expect(classifyAuthEndpoint(spoofTeams)).toBeNull();
+    expect(classifyAuthEndpoint(spoofTeamsPath)).toBeNull();
+    expect(extractRegionHintFromUrl(spoofTeamsPath)).toBeNull();
   });
 
   it('returns an informative error before a Teams token has been captured', async () => {
@@ -280,12 +502,12 @@ describe('presenceClient and multi-source token discovery', () => {
     expect(calls[1]?.body).toBe('');
   });
 
-  it('probes /ups/amer fallback if unconfirmed /ups/emea returns 404', async () => {
+  it('probes alternate regional UPS endpoints if unconfirmed region returns 404', async () => {
     const attemptedUrls: string[] = [];
     const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       attemptedUrls.push(url);
-      if (url.includes('/ups/emea/')) {
+      if (url.includes('/ups/region-a/')) {
         return new Response('Not Found', { status: 404 });
       }
       return new Response('{}', { status: 200 });
@@ -294,7 +516,7 @@ describe('presenceClient and multi-source token discovery', () => {
     setCapturedAuthForTests({
       presence: {
         token: 'mock-presence-bearer-token-1234567890',
-        baseUrl: 'https://teams.cloud.microsoft/ups/emea',
+        baseUrl: 'https://teams.cloud.microsoft/ups/region-a',
         endpointId: null,
         sessionId: null,
         clientVersion: null,
@@ -304,11 +526,12 @@ describe('presenceClient and multi-source token discovery', () => {
       fetchImpl: mockFetch,
     });
 
+    const expectedFallback = getRegionalUpsProbeOrder()[0];
     const res = await pushForcedAvailability('Busy');
     expect(res.ok).toBe(true);
     expect(attemptedUrls).toEqual([
-      'https://teams.cloud.microsoft/ups/emea/v1/me/forceavailability/',
-      'https://teams.cloud.microsoft/ups/amer/v1/me/forceavailability/',
+      'https://teams.cloud.microsoft/ups/region-a/v1/me/forceavailability/',
+      `https://teams.cloud.microsoft/ups/${expectedFallback}/v1/me/forceavailability/`,
     ]);
   });
 
@@ -357,14 +580,15 @@ describe('presenceClient and multi-source token discovery', () => {
 
   it('uses updated baseUrl when resetForcedAvailability retries with empty JSON body', async () => {
     const calls: Array<{ url: string; body: string }> = [];
+    const targetRegion = getRegionalUpsProbeOrder()[0];
     const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const body = String(init?.body ?? '');
       calls.push({ url, body });
-      if (url.includes('/ups/emea/')) {
+      if (url.includes('/ups/region-a/')) {
         return new Response('Not Found', { status: 404 });
       }
-      if (url.includes('/ups/amer/') && body === '') {
+      if (url.includes(`/ups/${targetRegion}/`) && body === '') {
         return new Response('Length Required', { status: 411 });
       }
       return new Response('{}', { status: 200 });
@@ -373,7 +597,7 @@ describe('presenceClient and multi-source token discovery', () => {
     setCapturedAuthForTests({
       presence: {
         token: 'mock-presence-bearer-token-1234567890',
-        baseUrl: 'https://teams.cloud.microsoft/ups/emea',
+        baseUrl: 'https://teams.cloud.microsoft/ups/region-a',
         endpointId: null,
         sessionId: null,
         clientVersion: null,
@@ -386,7 +610,7 @@ describe('presenceClient and multi-source token discovery', () => {
     const res = await resetForcedAvailability();
     expect(res.ok).toBe(true);
     expect(calls[calls.length - 1]).toEqual({
-      url: 'https://teams.cloud.microsoft/ups/amer/v1/me/forceavailability/',
+      url: `https://teams.cloud.microsoft/ups/${targetRegion}/v1/me/forceavailability/`,
       body: '{}',
     });
   });

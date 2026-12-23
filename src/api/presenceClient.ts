@@ -3,6 +3,7 @@ import {
   type CapturedPresenceAuth,
   getCapturedPresenceAuth,
   getNativeFetch,
+  getRegionalUpsProbeOrder,
   hasConfirmedUpsBaseUrl,
   invalidateCapturedPresenceAuth,
   setDiscoveredUpsBaseUrl,
@@ -15,7 +16,6 @@ export interface PresenceApiResult {
   error: string | null;
 }
 
-const REGIONAL_UPS_FALLBACKS = ['emea', 'amer', 'apac'] as const;
 const PINNED_NOTE_TAG = '<pinnednote></pinnednote>';
 
 function buildHeaders(auth: CapturedPresenceAuth): Record<string, string> {
@@ -92,7 +92,7 @@ async function probeAlternateUpsRegions(
   }
   const currentRegion = regionPart.toLowerCase();
 
-  for (const region of REGIONAL_UPS_FALLBACKS) {
+  for (const region of getRegionalUpsProbeOrder()) {
     if (region === currentRegion) {
       continue;
     }
